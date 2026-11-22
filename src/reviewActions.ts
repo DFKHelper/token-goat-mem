@@ -4,6 +4,8 @@ import type Database from "better-sqlite3";
 import { resolveIdArgOrThrow, UsageError } from "./cliRuntime.js";
 import { detectContradictions, type FactStatusUpdate } from "./contradiction.js";
 import { insertAuditLog, lastStateChangingAuditRow, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
+import { releaseLapsedHolds } from "./narrowing.js";
+import { holderStillRecalled } from "./retrieval.js";
 import { listFacts, setFactStatus, updateFact } from "./storage.js";
 import type { FactStatus } from "./types.js";
 
@@ -27,8 +29,14 @@ export function setStatusWithAudit(
 /** Statuses `mem review --promote/--reject` can act on. Both are review-resolvable *withheld* states -- a fact recall refuses to surface until a human decides -- which is the whole population the review loop exists to drain. */
 export const REVIEW_RESOLVABLE_STATUSES: readonly FactStatus[] = ["pending", "contested"];
 
+/** Releases every stored narrowing hold whose holder no longer counts or no longer reverses the held rule (`releaseLapsedHolds`), judging the holder by the same recall rule the read path uses (`holderStillRecalled`). Run by every writer that can change a holder -- forget, edit and edit-undo, consolidate --apply, and the contradiction reconciliation below (so also review and `mem epoch --gc`). Returns the ids released. */
+export function releaseStaleNarrowingHolds(db: Database.Database): string[] {
+  return releaseLapsedHolds(db, (holder) => holderStillRecalled(holder, holder.scopeRoot ?? process.cwd()));
+}
+
 /** Re-runs deterministic contradiction detection over the full detection pool and persists every transition it produces, including reinstatements of facts no longer contested. Shared by `mem epoch --gc` and by review's contested resolution so both agree, by construction, on which facts are still contested -- the divergence that let a `contested` status outlive the contradiction that caused it. */
 export function reconcileContradictions(db: Database.Database, event: string): readonly FactStatusUpdate[] {
+  releaseStaleNarrowingHolds(db);
   const pool = listFacts(db, { status: ["active", "pinned", "contested"] });
   const { updates } = detectContradictions(pool);
   for (const update of updates) {

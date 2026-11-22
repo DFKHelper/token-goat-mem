@@ -6,7 +6,7 @@ import { evaluateAnchor, isExistingDirectory, setUnverifiedReason, type AnchorCa
 import { budgetNow } from "./budgetClock.js";
 import { armBudgetTimer } from "./budgetTimer.js";
 import { screenForSecrets } from "./capture.js";
-import { resolveContradictions, scopeShadowedIds } from "./contradiction.js";
+import { releaseLapsedHoldsIn, resolveContradictions, scopeShadowedIds } from "./contradiction.js";
 import { isInsideOrEqual, normalizePath } from "./pathUtils.js";
 import { identityMatches, isBoundToRoot } from "./projectIdentity.js";
 import { ageInDays } from "./timeUtils.js";
@@ -826,6 +826,11 @@ export function isCodified(fact: Fact): boolean {
   return typeof fact.codified_by === "string" && fact.codified_by.trim().length > 0;
 }
 
+/** Whether recall would still surface `holder`, the fact a narrowing hold names: not codified into a rule file and not anchor-`contradicted` (an expired `valid-until` is the case this exists for). The one definition both recall gates and the persisted release (src/reviewActions.ts) use, so the in-memory and stored verdicts cannot drift. */
+export function holderStillRecalled(holder: Fact, root: string, anchorDeadline?: number, anchorCacheStore?: AnchorCacheStore): boolean {
+  return !isCodified(holder) && evaluateFactFreshness(holder, root, anchorDeadline, undefined, anchorCacheStore) !== "contradicted";
+}
+
 /** The correctness gate `retrieve()` applies before ranking, extracted so another consumer of the live store -- today only `mem dream`'s premise pool -- can filter to facts mem would actually assert without reimplementing contradiction resolution and freshness evaluation by hand. `facts` may be the full store contents (this does its own status filtering, same as `retrieve()`). Excludes: `superseded`, `pending`, `contested`, and contradiction losers (mirrors `contradictionFromStatus`'s "withheld" outcomes), plus anything anchor-`contradicted` against `root`. `unverified` is not grounds for exclusion here either -- only `contradicted` is. */
 export function selectVerifiedFacts(
   facts: readonly Fact[],
@@ -833,7 +838,8 @@ export function selectVerifiedFacts(
   anchorDeadline?: number,
   anchorCacheStore?: AnchorCacheStore
 ): readonly Fact[] {
-  const liveCandidates = facts.filter((fact) => fact.status !== "superseded");
+  const released = releaseLapsedHoldsIn(facts, (holder) => holderStillRecalled(holder, root, anchorDeadline, anchorCacheStore));
+  const liveCandidates = released.filter((fact) => fact.status !== "superseded");
   const { facts: resolved } = resolveContradictions(liveCandidates);
   return resolved.filter((fact) => {
     if (fact.status !== "active" && fact.status !== "pinned") {
@@ -848,8 +854,9 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   const now = options.now ?? new Date();
   const anchorDeadline = budgetNow() + (options.anchorTimeBudgetMs ?? DEFAULT_ANCHOR_TIME_BUDGET_MS);
 
-  // Superseded facts are excluded up front — "kept for audit, not surfaced" (P4) is unconditional, unlike pending/contested which can still appear (caveated) outside --hint-format.
-  const liveCandidates = facts.filter((fact) => fact.status !== "superseded");
+  // Superseded facts are excluded up front — "kept for audit, not surfaced" (P4) is unconditional, unlike pending/contested which can still appear (caveated) outside --hint-format. A hold whose holder is gone, superseded, pending, codified or expired is released first, from the pool as handed in: a superseded holder is dropped by the filter below.
+  const released = releaseLapsedHoldsIn(facts, (holder) => holderStillRecalled(holder, options.root, anchorDeadline, options.anchorCacheStore));
+  const liveCandidates = released.filter((fact) => fact.status !== "superseded");
   const { facts: resolved } = resolveContradictions(liveCandidates);
   // A codified fact (`Fact.codified_by`) is already in a rule file the host loads, so injecting it again is redundant. Dropped after contradiction resolution, not before, so a codified fact still supersedes its rivals; clearing `codified_by` is all it takes to bring it back.
   const pool = resolved.filter((fact) => fact.status !== "superseded" && !isCodified(fact));

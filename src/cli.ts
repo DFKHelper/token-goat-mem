@@ -1,5 +1,7 @@
 /** Commander-based CLI wiring for `mem` (design plan Sections 3/4/5/6, AGENTS.md's command list). This module owns argument parsing, input validation at the CLI boundary (raw `string` -> `FactKind` /`FactScope`/`FactStatus`), output formatting, and orchestration across the already-built domain modules (storage.ts, capture.ts, retrieval.ts, contradiction.ts, anchors.ts, integration-seam.ts). It does not reimplement any of their logic -- every command is a thin composition of the exported functions those modules already provide. `buildProgram()` is exported separately from `run()` so tests can construct and introspect a fresh Commander program without going through `process.argv`/`process.exit` (mirrors token-goat's own `src/cli.ts` convention). `run()` is the actual entry point `src/main.ts` calls. Exit-code / stream contract (normative for every command): - exit 0 -- success. All requested data goes to **stdout**; stderr is empty. "Nothing found" outcomes (`no matching facts`, `no facts stored`, `nothing needs review`) are successes, not errors. `--hint-format` additionally *always* exits 0, even on internal failure -- the seam fails open to an empty, well-formed TGMEM payload by design (Section 4). - exit 1 -- user/usage error: invalid arguments or option values, unknown fact id, an invalid state transition (e.g. promoting a non-pending fact), input rejected by secret screening, or a Commander parse error (unknown command, missing argument). The input was wrong; retrying the same invocation will fail the same way. - exit 2 -- internal/unexpected error: DB open/IO failure, or any bug-class exception. The input may have been fine; the environment or mem itself is what failed. Diagnostics always go to **stderr** as a single `mem: <message>` line (Commander writes its own usage diagnostics to stderr in its own format); stdout carries data only, so piping stdout is always safe. `--help`/`--version` are successes (exit 0). Every action is wrapped in `guard()`, which enforces that contract: it maps a thrown error to a single `mem: <message>` stderr line and `process.exitCode` 1 or 2 (`UsageError` and the capture module's validation/secret errors are user errors; everything else is internal) -- never a partial stack trace, never a hard `process.exit()` (that would truncate buffered stdout on Windows pipes; letting the event loop drain naturally, same as token-goat's `main.ts` shim, guarantees output flushes first). */
 
+import { existsSync } from "node:fs";
+
 import { Command } from "commander";
 import type Database from "better-sqlite3";
 
@@ -32,6 +34,7 @@ import { formatAuditLine, registerLogCommand } from "./timeline.js";
 import {
   promotePending,
   reconcileContradictions,
+  releaseStaleNarrowingHolds,
   rejectPending,
   setStatusWithAudit,
   undoReject,
@@ -94,6 +97,7 @@ import {
   isForgetReason,
   lastStateChangingAuditRow,
   listAuditLogForFact,
+  openDbReadOnly,
   resolveDbPath,
   SUPERSEDED_AS_DUPLICATE_PREFIX,
   SUPERSEDED_BY_FACT_PREFIX,
@@ -308,6 +312,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
       factId: fact.id,
       detail: `undid edit, restored ${Object.keys(patch).join(", ")}`,
     });
+    releaseStaleNarrowingHolds(db);
     return restored;
   });
   // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
@@ -1311,6 +1316,12 @@ interface ConsolidateCliOptions {
 
 /** `mem consolidate` in full: pick the pass, run it read-only, and -- only under `--apply` -- route every loser through `setStatusWithAudit` so the transition is transactional and audit-logged. The two passes deliberately share one command rather than joining `mem epoch --gc`. That pass is the non-interactive retention job a polling consumer may run unattended; giving it the power to supersede *active* facts would make an existing, already-wired invocation newly destructive with no dry run in front of it. `mem consolidate` is the opposite contract: nothing happens until a human has seen the listing and typed `--apply`. */
 function runConsolidate(db: Database.Database, options: ConsolidateCliOptions, now: Date): string {
+  assertConsolidateOptions(options);
+  return runConsolidatePass(db, options, now);
+}
+
+/** The flag-composition checks of `runConsolidate`, apart from the store so the read-only narrowing dispatch can refuse a bad invocation before it looks for a store at all. */
+function assertConsolidateOptions(options: ConsolidateCliOptions): void {
   const stale = options.stale === true;
   const crossProject = options.crossProject === true;
   const related = options.related === true;
@@ -1340,10 +1351,31 @@ function runConsolidate(db: Database.Database, options: ConsolidateCliOptions, n
   if (options.dryRun === true && options.narrowing !== true) {
     throw new UsageError("--dry-run applies to --narrowing; the other passes already print before --apply writes");
   }
+  if (options.narrowing === true && (applied || stale || crossProject || related || options.threshold !== undefined || options.staleDays !== undefined)) {
+    throw new UsageError("--narrowing is report-only and does not compose with --apply/--stale/--cross-project/--related/--threshold/--stale-days; a new explicit capture does the holding");
+  }
+}
+
+/** `mem consolidate --narrowing` against a store opened read-only: it never creates, migrates or snapshots one, so an absent store is a plain message and not a database born by asking about it. */
+function narrowingReportReadOnly(): string {
+  const dbPath = resolveDbPath();
+  if (!existsSync(dbPath)) {
+    return "no memory store exists yet, so there are no narrowing pairs (dry run, nothing created)";
+  }
+  const db = openDbReadOnly(dbPath);
+  try {
+    return formatNarrowingPairs(findNarrowingPairs(db));
+  } finally {
+    db.close();
+  }
+}
+
+function runConsolidatePass(db: Database.Database, options: ConsolidateCliOptions, now: Date): string {
+  const stale = options.stale === true;
+  const crossProject = options.crossProject === true;
+  const related = options.related === true;
+  const applied = options.apply === true;
   if (options.narrowing === true) {
-    if (applied || stale || crossProject || related || options.threshold !== undefined || options.staleDays !== undefined) {
-      throw new UsageError("--narrowing is report-only and does not compose with --apply/--stale/--cross-project/--related/--threshold/--stale-days; a new explicit capture does the holding");
-    }
     return formatNarrowingPairs(findNarrowingPairs(db));
   }
   if (crossProject) {
@@ -2347,6 +2379,7 @@ export function buildProgram(): Command {
             detail = `${detail}${FORGET_REASON_MARKER}${reason}`;
           }
           setStatusWithAudit(db, existing.id, "superseded", "forget", detail);
+          releaseStaleNarrowingHolds(db);
           if (wasContested) {
             reconcileContradictions(db, "forget");
           }
@@ -2529,6 +2562,8 @@ export function buildProgram(): Command {
               detail,
               priorJson: buildEditPriorPayload(existing, patch, allowlist, priorScreenContext),
             });
+            // An edit can end a hold this fact placed (new text, a rescope, a new anchor), so the holds it names are re-judged in the same transaction.
+            releaseStaleNarrowingHolds(db);
             return fact;
           });
           // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
@@ -2675,7 +2710,19 @@ export function buildProgram(): Command {
     )
     .action(
       guard(async (options: ConsolidateCliOptions) => {
-        const output = await withDb((db) => runConsolidate(db, options, new Date()));
+        if (options.narrowing === true) {
+          assertConsolidateOptions(options);
+          process.stdout.write(`${narrowingReportReadOnly()}\n`);
+          return;
+        }
+        const output = await withDb((db) => {
+          const text = runConsolidate(db, options, new Date());
+          // --apply supersedes facts, and one of them may be the newer fact a narrowing hold names.
+          if (options.apply === true) {
+            releaseStaleNarrowingHolds(db);
+          }
+          return text;
+        });
         process.stdout.write(`${output}\n`);
       })
     );

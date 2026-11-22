@@ -24,13 +24,26 @@ function isKeyedDetectionFact(fact: Fact): fact is KeyedFact {
 }
 
 /** The status a fact leaving `contested` returns to. A pin is a deliberate user act that exempts a fact from time-decay, and contesting it overwrote that status -- so reinstating unconditionally to `active` would silently destroy the pin as a side effect of an unrelated contradiction being resolved. `prior_status` (storage.setFactStatus) records what to come back to; `active` is the fallback for rows written before that column existed. */
-function reinstatedStatus(fact: Fact): "active" | "pinned" {
+export function reinstatedStatus(fact: Fact): "active" | "pinned" {
   return fact.prior_status === "pinned" ? "pinned" : "active";
 }
 
-/** Whether `fact` is a narrowing hold: contested with `held_by` naming the newer fact that narrows it. The reinstatement pass below must not clear it, because the hold was placed by src/narrowing.ts, not by this detector, and no subject bucket exists to resolve it from. Only `mem review --promote` (or any write that returns the fact to circulation, see `setFactStatus`) lifts it. */
+/** Whether `fact` is a narrowing hold: contested with `held_by` naming the newer fact that narrows it. The reinstatement pass below must not clear it, because the hold was placed by src/narrowing.ts, not by this detector, and no subject bucket exists to resolve it from. Only `mem review --promote` (or any write that returns the fact to circulation, see `setFactStatus`), or a holder that no longer counts (see `holderCounts`), lifts it. */
 export function isNarrowingHold(fact: Fact): boolean {
   return fact.status === "contested" && typeof fact.held_by === "string" && fact.held_by.length > 0;
+}
+
+/** Whether the fact a hold names still withholds the older rule: it is present, live (`active` or `pinned`) and `usable` says recall would still surface it (the caller owns codified and expired-anchor judgement, which need modules this one must not import). A missing, forgotten, superseded, pending, contested, codified or expired holder means the older rule has no visible replacement, so the hold must not stand: withholding a rule nothing replaces is the costly error, releasing one is not. */
+export function holderCounts(holder: Fact | undefined, usable: (holder: Fact) => boolean): boolean {
+  return holder !== undefined && (holder.status === "active" || holder.status === "pinned") && usable(holder);
+}
+
+/** `facts` with every narrowing hold whose holder no longer counts returned to the status it held before (and `held_by` cleared), in memory only. `facts` must carry the holder's row whatever its status -- a superseded holder is what this exists to see -- so a recall path calls it on the pool it was handed before dropping superseded rows. A holder absent from `facts` is treated as gone, which on a caller-filtered pool can release a hold whose holder is merely out of that pool's scope: the cheap direction, the older rule injects beside a newer one it was not shown with. The persisted counterpart is `releaseLapsedHolds` in src/narrowing.ts. */
+export function releaseLapsedHoldsIn(facts: readonly Fact[], usable: (holder: Fact) => boolean): Fact[] {
+  const byId = new Map(facts.map((fact) => [fact.id, fact]));
+  return facts.map((fact) =>
+    isNarrowingHold(fact) && !holderCounts(byId.get(fact.held_by as string), usable) ? { ...fact, status: reinstatedStatus(fact), held_by: null } : fact
+  );
 }
 
 /** One subject+scope bucket that contains two or more distinct values, i.e. a live contradiction. */

@@ -1,11 +1,12 @@
-/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms, not a near-restatement, and a cue the older text does not already carry. A pair then lands in one of two tiers. `hold` (the only tier a capture acts on) needs a user-sourced newer fact, a reversal cue (no longer, anymore, instead, rather than, no more; never "no longer than", "no more than" or "instead of") in a clause that itself covers at least {@link HOLD_COVERAGE} of the OLDER fact's topic set, shared terms covering at least that much overall, no carve-out word anywhere in the newer text, and no keep or still clause. `report` is everything else that has a cue and covers at least {@link REPORT_COVERAGE}: carve-out cues (except, unless, only, but not) usually refine a rule rather than reverse it, so they are listed by `mem consolidate --narrowing` for a human and never change a status. The hold is `contested` with `held_by` naming the newer fact (see `isNarrowingHold` in src/contradiction.ts), lifted only by `mem review`. */
+/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms, not a near-restatement, and a cue the older text does not already carry. A pair then lands in one of two tiers. `hold` (the only tier a capture acts on) needs a user-sourced newer fact, a reversal cue (no longer, anymore, instead, rather than, no more; never "no longer than", "no more than" or "instead of") in a clause that itself covers at least {@link HOLD_COVERAGE} of the OLDER fact's topic set, shared terms covering at least that much overall, no carve-out word anywhere in the newer text, no keep or still clause, and a recall scope that covers the older fact's (`recallScopeCovers`). `report` is everything else that has a cue and covers at least {@link REPORT_COVERAGE}: carve-out cues (except, unless, only, but not) usually refine a rule rather than reverse it, so they are listed by `mem consolidate --narrowing` for a human and never change a status. The hold is `contested` with `held_by` naming the newer fact (see `isNarrowingHold` in src/contradiction.ts), lifted by `mem review`, or released when the newer fact stops counting (`releaseLapsedHolds`). */
 
 import type Database from "better-sqlite3";
 
 import { comparabilityKey, jaccard, topicKeys } from "./consolidate.js";
-import { computeProjectIdentityGroups } from "./contradiction.js";
+import { computeProjectIdentityGroups, holderCounts, isNarrowingHold, reinstatedStatus } from "./contradiction.js";
 import { insertAuditLog } from "./db.js";
 import { extractFacets } from "./facets.js";
+import { recallScopeCovers } from "./projectIdentity.js";
 import { getFactById, listFacts, setFactStatus } from "./storage.js";
 import type { Fact } from "./types.js";
 
@@ -176,7 +177,8 @@ export function evaluateNarrowing(newer: Fact, older: Fact, newerTopics: Readonl
     coverage >= HOLD_COVERAGE &&
     !carvesOut &&
     !hasKeepClause(newer.text) &&
-    reversalClauseCoversOlder(newer.text, older.text);
+    reversalClauseCoversOlder(newer.text, older.text) &&
+    recallScopeCovers(newer, older);
   return { older, newer, tier: holds ? "hold" : "report", sharedTopics, coverage, cues };
 }
 
@@ -196,7 +198,14 @@ export function findNarrowingAmong(facts: readonly Fact[], topicsOf: (fact: Fact
       }
     }
   }
-  return pairs.sort((a, b) => a.older.id.localeCompare(b.older.id) || a.newer.id.localeCompare(b.newer.id));
+  return pairs.sort((a, b) => compareCaptured(a.older, b.older) || a.older.id.localeCompare(b.older.id) || compareCaptured(a.newer, b.newer) || a.newer.id.localeCompare(b.newer.id));
+}
+
+/** Orders two facts by parsed capture time, an unparseable time last; 0 on a tie so the caller falls through to ids. */
+function compareCaptured(a: Fact, b: Fact): number {
+  const left = Number.isNaN(capturedMs(a)) ? Number.POSITIVE_INFINITY : capturedMs(a);
+  const right = Number.isNaN(capturedMs(b)) ? Number.POSITIVE_INFINITY : capturedMs(b);
+  return left === right ? 0 : left < right ? -1 : 1;
 }
 
 /** The live pool the pass reads: active and pinned unkeyed preferences (a pinned newer fact may narrow; a pinned older one is never touched, see {@link evaluateNarrowing}). */
@@ -251,6 +260,43 @@ export function holdNarrowed(db: Database.Database, pair: NarrowingPair): boolea
       `resolve with \`mem review --promote ${current.id}\` to keep it or \`--reject\` to drop it`,
   });
   return true;
+}
+
+/** Audit event written on a held fact when its hold is released because the newer fact no longer holds it. */
+export const NARROWING_RELEASED_EVENT = "narrowing_released";
+
+/** Persisted release: every stored hold whose holder no longer counts (gone, retired, pending, codified or expired, per `usable`) or whose pair, re-evaluated against the live pool, no longer reaches the hold tier (the holder was edited, rescoped, or lost its user source) goes back to the status it held before, with an audit row. Read-time recall already ignores the first group (`releaseLapsedHoldsIn`); this keeps the stored status, `mem review` and `mem epoch --gc` in step, and is the only place an edit of the holder is noticed. A hold whose holder is alive, unchanged and in scope is never touched. Returns the ids released. */
+export function releaseLapsedHolds(db: Database.Database, usable: (holder: Fact) => boolean): string[] {
+  const holds = listFacts(db, { status: "contested" }).filter(isNarrowingHold);
+  if (holds.length === 0) {
+    return [];
+  }
+  const pool = livePreferences(db);
+  const topicsOf = (fact: Fact): ReadonlySet<string> => topicKeys(db, fact.id);
+  const released: string[] = [];
+  for (const held of holds) {
+    const holder = getFactById(db, held.held_by as string);
+    let reason: string | null = null;
+    if (!holderCounts(holder, usable)) {
+      reason = "its holder is gone, retired or no longer recalled";
+    } else {
+      const holderInPool = pool.find((fact) => fact.id === holder?.id);
+      const asActive: Fact = { ...held, status: "active" };
+      const stillHolds =
+        holderInPool !== undefined &&
+        findNarrowingAmong([...pool.filter((fact) => fact.id !== held.id), asActive], topicsOf, holderInPool).some((pair) => pair.older.id === held.id && pair.tier === "hold");
+      if (!stillHolds) {
+        reason = "the newer fact no longer reverses it within a scope that covers it";
+      }
+    }
+    if (reason === null) {
+      continue;
+    }
+    setFactStatus(db, held.id, reinstatedStatus(held));
+    insertAuditLog(db, { event: NARROWING_RELEASED_EVENT, factId: held.id, detail: `released hold held by ${held.held_by}: ${reason}` });
+    released.push(held.id);
+  }
+  return released;
 }
 
 /** Called after a new explicit capture is stored: holds every older live preference the new fact narrows. Returns the ids held. Runs inside the capture transaction, so the new fact and the holds commit together. */

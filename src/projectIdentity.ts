@@ -269,3 +269,26 @@ export function isBoundToRoot(fact: Fact, root: string): boolean {
   // scope === "path": bound when the target sits at or beneath the querying root.
   return isInsideOrEqual(scopeRoot, normalizedRoot);
 }
+
+/** Whether every checkout that recalls `held` also recalls `holder`, judged from the two facts' stored scope binding alone (no filesystem read), so a hold is placed only where the newer rule is visible wherever the older one is. A global holder covers everything and nothing narrower covers a global fact; a project fact with a repository identity is recalled by every checkout of that repository, so the holder must carry the same identity, and one without an identity is recalled by its own root only, so the holder must share that root; a path holder is recalled at every root containing it, so it covers a path fact only when it sits at or inside that fact's root. limit: a checkout whose remote changed after capture may recall by path alone, revisit-when: a hold is seen released or kept wrongly there. */
+export function recallScopeCovers(holder: Fact, held: Fact): boolean {
+  if (holder.scope === "global") {
+    return true;
+  }
+  if (held.scope === "global" || holder.scope !== held.scope) {
+    return false;
+  }
+  const holderRoot = holder.scopeRoot ?? null;
+  const heldRoot = held.scopeRoot ?? null;
+  if (holderRoot === null || heldRoot === null) {
+    return false;
+  }
+  if (held.scope === "path") {
+    return isInsideOrEqual(normalizePath(resolve(holderRoot)), normalizePath(resolve(heldRoot)));
+  }
+  const heldRepo = held.scopeRepo ?? null;
+  if (heldRepo !== null) {
+    return (holder.scopeRepo ?? null) === heldRepo;
+  }
+  return normalizePath(resolve(holderRoot)) === normalizePath(resolve(heldRoot));
+}
