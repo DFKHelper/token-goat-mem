@@ -28,6 +28,14 @@ function reinstatedStatus(fact: Fact): "active" | "pinned" {
   return fact.prior_status === "pinned" ? "pinned" : "active";
 }
 
+/** `prior_status` sentinel on a `contested` fact that `src/narrowing.ts` holds because a newer preference narrows it. An ordinary contest records the status the fact came from (`active` or `pinned`), so `contested` here marks a hold this detector did not place and cannot lift. */
+export const NARROWING_HOLD_PRIOR_STATUS: FactStatus = "contested";
+
+/** Whether `fact` is a narrowing hold: unkeyed, contested, sentinel prior status. The reinstatement pass below must not clear it, because it has no subject bucket to be resolved from and the pass reads that as "never legitimately contested". Only `mem review` lifts the hold. */
+export function isNarrowingHold(fact: Fact): boolean {
+  return fact.status === "contested" && fact.subject === null && fact.prior_status === NARROWING_HOLD_PRIOR_STATUS;
+}
+
 /** One subject+scope bucket that contains two or more distinct values, i.e. a live contradiction. */
 export interface ContradictionGroup {
   readonly subject: string;
@@ -284,7 +292,7 @@ export function detectContradictions(facts: readonly Fact[]): ContradictionDetec
   const contestedGroupIds = new Set(groups.filter((group) => group.resolution === "contested").flatMap((group) => group.factIds));
   const alreadyUpdatedIds = new Set(updates.map((update) => update.factId));
   for (const fact of facts) {
-    if (fact.status !== "contested" || contestedGroupIds.has(fact.id) || alreadyUpdatedIds.has(fact.id)) {
+    if (fact.status !== "contested" || contestedGroupIds.has(fact.id) || alreadyUpdatedIds.has(fact.id) || isNarrowingHold(fact)) {
       continue;
     }
     const restored = reinstatedStatus(fact);

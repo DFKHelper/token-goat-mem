@@ -48,7 +48,7 @@ export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
 }
 
 /** Which facts may be compared at all. Same kind (a preference and a decision that share vocabulary are two different claims, not one restated) and same scope binding (a global fact and a project-scoped one surface in different places, so neither is redundant given the other). The scope-binding component is a precomputed `projectGroups` id (from `contradiction.ts`'s `computeProjectIdentityGroups`, keyed by `fact.scope` so path/global/project facts never merge) rather than a raw `scopeRoot` comparison, so a duplicate cluster spans the same "same project" notion `sameContradictionBucket` below uses to keep a live contradiction out of a cluster -- two clones or worktrees of one repository compare as the same project here too, via one shared computation rather than a second, independently-derived definition. */
-function comparabilityKey(fact: Fact, projectGroups: ReadonlyMap<string, string>): string {
+export function comparabilityKey(fact: Fact, projectGroups: ReadonlyMap<string, string>): string {
   return [fact.kind, projectGroups.get(fact.id) ?? ""].join(" ");
 }
 
@@ -65,7 +65,7 @@ function preferenceOrder(a: Fact, b: Fact): number {
   return captured !== 0 ? captured : a.id.localeCompare(b.id);
 }
 
-function topicKeys(db: Db, factId: string): Set<string> {
+export function topicKeys(db: Db, factId: string): Set<string> {
   return new Set(
     listTermsForFact(db, factId)
       .filter((term) => term.kind === "topic")

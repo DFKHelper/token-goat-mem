@@ -1,0 +1,175 @@
+/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms covering at least {@link MIN_OVERLAP} of the smaller topic set, not a near-restatement, and a cue the older text does not already carry. The hold is `contested` with the {@link NARROWING_HOLD_PRIOR_STATUS} sentinel (see src/contradiction.ts), lifted only by `mem review`. */
+
+import type Database from "better-sqlite3";
+
+import { comparabilityKey, jaccard, topicKeys } from "./consolidate.js";
+import { computeProjectIdentityGroups, NARROWING_HOLD_PRIOR_STATUS } from "./contradiction.js";
+import { insertAuditLog } from "./db.js";
+import { getFactById, listFacts, setFactStatus } from "./storage.js";
+import type { Fact } from "./types.js";
+
+/** Audit event written on the older fact when a newer one narrows it. */
+export const NARROWING_EVENT = "narrowing_contested";
+
+/** Topic terms the two facts must share before they count as one topic: one shared word is vocabulary, not subject matter. */
+export const MIN_SHARED_TOPICS = 2;
+
+/** Shared terms over the smaller topic set: the newer text restricting the older one reuses most of the older one's subject matter. */
+export const MIN_OVERLAP = 0.5;
+
+/** At or above this Jaccard the newer fact restates the older one; that is the duplicate pass's case, not a narrowing. */
+export const RESTATEMENT_JACCARD = 0.8;
+
+/** Single-token cues that a statement restricts or reverses an earlier one. */
+const CUE_TOKENS: ReadonlySet<string> = new Set(["only", "except", "unless", "instead", "anymore", "excluding", "exception"]);
+
+/** Two-token cues, joined by one space. */
+const CUE_PHRASES: readonly string[] = ["no longer", "no more", "rather than", "other than", "but not"];
+
+/** Lowercase word tokens, the same shape `polaritySignature` uses, kept local so a retrieval tokenizer change cannot move this detector. */
+function words(text: string): string[] {
+  // "read-only", "write-only" and "only-child" style compounds are one word, not the cue "only".
+  const unjoined = text.toLowerCase().replace(/[a-z0-9]+-only\b|\bonly-[a-z0-9]+/gu, " ");
+  return unjoined.replace(/’/gu, "'").match(/[a-z0-9]+(?:'[a-z0-9]+)*/gu) ?? [];
+}
+
+/** The narrowing or reversal cues present in `text`, in a stable order. */
+export function narrowingCues(text: string): string[] {
+  const tokens = words(text);
+  const joined = ` ${tokens.join(" ")} `;
+  const cues = [...CUE_TOKENS].filter((cue) => tokens.includes(cue));
+  for (const phrase of CUE_PHRASES) {
+    if (joined.includes(` ${phrase} `)) {
+      cues.push(phrase);
+    }
+  }
+  return cues;
+}
+
+/** One older fact a newer fact narrows. */
+export interface NarrowingPair {
+  readonly older: Fact;
+  readonly newer: Fact;
+  /** Topic terms both facts carry, sorted. */
+  readonly sharedTopics: readonly string[];
+  /** Cues found in the newer text and absent from the older text. */
+  readonly cues: readonly string[];
+}
+
+/** A fact the pass may reason about at all: an unkeyed preference. Keyed facts belong to `detectContradictions`. */
+function isUnkeyedPreference(fact: Fact): boolean {
+  return fact.kind === "preference" && fact.subject === null && fact.value === null;
+}
+
+/** Whether `newer` narrows `older`, given both topic sets and a scope-family check the caller already made. Pure. */
+export function evaluateNarrowing(newer: Fact, older: Fact, newerTopics: ReadonlySet<string>, olderTopics: ReadonlySet<string>): NarrowingPair | null {
+  if (newer.id === older.id || !isUnkeyedPreference(newer) || !isUnkeyedPreference(older)) {
+    return null;
+  }
+  if (older.status !== "active" || (newer.status !== "active" && newer.status !== "pinned")) {
+    return null;
+  }
+  if (newer.captured_at <= older.captured_at) {
+    return null;
+  }
+  const sharedTopics = [...newerTopics].filter((term) => olderTopics.has(term)).sort();
+  const smaller = Math.min(newerTopics.size, olderTopics.size);
+  if (sharedTopics.length < MIN_SHARED_TOPICS || smaller === 0 || sharedTopics.length / smaller < MIN_OVERLAP) {
+    return null;
+  }
+  if (jaccard(newerTopics, olderTopics) >= RESTATEMENT_JACCARD) {
+    return null;
+  }
+  const olderCues = new Set(narrowingCues(older.text));
+  const cues = narrowingCues(newer.text).filter((cue) => !olderCues.has(cue));
+  return cues.length === 0 ? null : { older, newer, sharedTopics, cues };
+}
+
+/** Every pair in `facts` where the later fact narrows the earlier one, oldest fact first. Reads only the facts and `topicsOf`; writes nothing. */
+export function findNarrowingAmong(facts: readonly Fact[], topicsOf: (fact: Fact) => ReadonlySet<string>, newerOnly?: Fact): NarrowingPair[] {
+  const groups = computeProjectIdentityGroups(facts, (fact) => fact.scope);
+  const pairs: NarrowingPair[] = [];
+  for (const newer of newerOnly === undefined ? facts : [newerOnly]) {
+    const key = comparabilityKey(newer, groups);
+    for (const older of facts) {
+      if (comparabilityKey(older, groups) !== key) {
+        continue;
+      }
+      const pair = evaluateNarrowing(newer, older, topicsOf(newer), topicsOf(older));
+      if (pair !== null) {
+        pairs.push(pair);
+      }
+    }
+  }
+  return pairs.sort((a, b) => a.older.id.localeCompare(b.older.id) || a.newer.id.localeCompare(b.newer.id));
+}
+
+/** The live pool the pass reads: active and pinned unkeyed preferences (a pinned newer fact may narrow; a pinned older one is never touched, see {@link evaluateNarrowing}). */
+function livePreferences(db: Database.Database): Fact[] {
+  return listFacts(db, { kind: "preference", status: ["active", "pinned"] }).filter(isUnkeyedPreference);
+}
+
+/** Dry run: every narrowing pair in the store, nothing written. */
+export function findNarrowingPairs(db: Database.Database): NarrowingPair[] {
+  const facts = livePreferences(db);
+  const cache = new Map<string, ReadonlySet<string>>();
+  const topicsOf = (fact: Fact): ReadonlySet<string> => {
+    let topics = cache.get(fact.id);
+    if (topics === undefined) {
+      topics = topicKeys(db, fact.id);
+      cache.set(fact.id, topics);
+    }
+    return topics;
+  };
+  return findNarrowingAmong(facts, topicsOf);
+}
+
+/** The dry-run listing: one line per pair, ids and structure only (no fact text), so the output is safe to save or paste. */
+export function formatNarrowingPairs(pairs: readonly NarrowingPair[]): string {
+  if (pairs.length === 0) {
+    return "no narrowing pairs found (dry run, nothing changed)";
+  }
+  const lines = [`${pairs.length} narrowing pair${pairs.length === 1 ? "" : "s"}: an older preference restricted or reversed by a newer one (dry run, nothing changed)`];
+  for (const { older, newer, sharedTopics, cues } of pairs) {
+    lines.push(`  older ${older.id}  newer ${newer.id}  kind=${older.kind} scope=${older.scope}  shared-topics=${sharedTopics.length}  cues=${cues.join(",")}`);
+  }
+  lines.push("a new explicit capture holds the older fact contested on its own; `mem review --promote <id>` keeps it, `--reject` drops it");
+  return lines.join("\n");
+}
+
+/** Holds `pair.older` as contested, with an audit row naming `pair.newer`. The write is skipped when the older fact is no longer plain `active` or no longer unkeyed, so a stale pair never overwrites a status another writer just set. Returns whether it applied. */
+export function holdNarrowed(db: Database.Database, pair: NarrowingPair): boolean {
+  const current = getFactById(db, pair.older.id);
+  if (current === undefined || current.status !== "active" || !isUnkeyedPreference(current)) {
+    return false;
+  }
+  setFactStatus(db, current.id, "contested", { priorStatus: NARROWING_HOLD_PRIOR_STATUS });
+  insertAuditLog(db, {
+    event: NARROWING_EVENT,
+    factId: current.id,
+    detail:
+      `held contested: narrowed by newer fact ${pair.newer.id} (shared topics: ${pair.sharedTopics.length}, cues: ${pair.cues.join(", ")}); ` +
+      `resolve with \`mem review --promote ${current.id}\` to keep it or \`--reject\` to drop it`,
+  });
+  return true;
+}
+
+/** Called after a new explicit capture is stored: holds every older live preference the new fact narrows. Returns the ids held. Runs inside the capture transaction, so the new fact and the holds commit together. */
+export function applyNarrowingForCapture(db: Database.Database, captured: Fact): string[] {
+  if (!isUnkeyedPreference(captured) || captured.status !== "active") {
+    return [];
+  }
+  const facts = livePreferences(db);
+  const topics = (fact: Fact): ReadonlySet<string> => topicKeys(db, fact.id);
+  const newer = facts.find((fact) => fact.id === captured.id);
+  if (newer === undefined) {
+    return [];
+  }
+  const held: string[] = [];
+  for (const pair of findNarrowingAmong(facts, topics, newer)) {
+    if (holdNarrowed(db, pair)) {
+      held.push(pair.older.id);
+    }
+  }
+  return held;
+}

@@ -7,6 +7,7 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot, parseValidUntilDeadline } from "./anchors.js";
 import { parseStrictIsoTimestamp } from "./timeUtils.js";
 import { insertAuditLog, listAuditLogForFact, STAMPED_REF_DETAIL_MARKER, SUPERSEDED_AS_DUPLICATE_PREFIX } from "./db.js";
+import { applyNarrowingForCapture } from "./narrowing.js";
 import { resolveProjectIdentity } from "./projectIdentity.js";
 import { isBoundToRoot } from "./projectIdentity.js";
 import {
@@ -1127,6 +1128,8 @@ export interface CaptureResult {
   readonly supersededPendingDuplicateCount?: number;
   /** True when the text matched an existing `pending` fact and this call recorded a sighting on it (see {@link recordSighting}) instead of filing a second row. See {@link captureSuggested}. Never implies promotion or a status change -- `fact` is the pre-existing `pending` row, sighted again, nothing more. */
   readonly sighted?: boolean;
+  /** Ids of older preferences this capture narrowed and so holds `contested` (see src/narrowing.ts). Absent when none. */
+  readonly narrowedIds?: readonly string[];
   /** True when the text matched a fact already bound to this root that was *not* `pending` -- `active`, `superseded`, anything -- so no row was filed and no sighting recorded. `fact` is the pre-existing row, untouched. Mutually exclusive with {@link sighted}: a `pending` match takes the sighting path, everything else lands here. See {@link captureSuggested}. */
   readonly alreadyKnown?: boolean;
 }
@@ -1448,7 +1451,10 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       };
     }
 
-    return { fact: writeFact(db, newFact, "capture_explicit", (f) => `stored active ${factNounPhrase(f.kind)} (scope=${f.scope})`) };
+    const stored = writeFact(db, newFact, "capture_explicit", (f) => `stored active ${factNounPhrase(f.kind)} (scope=${f.scope})`);
+    // An older unkeyed preference this one narrows is held contested in the same transaction; see src/narrowing.ts.
+    const narrowedIds = applyNarrowingForCapture(db, stored);
+    return narrowedIds.length === 0 ? { fact: stored } : { fact: stored, narrowedIds };
   });
   // BEGIN IMMEDIATE, for the same reason as `writeFact`: this reads (`findReaffirmableFact`) before it writes, and once this outer transaction is open, the nested `writeFact` transaction it may call degrades to a savepoint -- so this outer invocation is the one that decides whether the read-then-write pair is safe against a concurrent writer under WAL.
   const outcome = tx.immediate();

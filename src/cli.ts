@@ -66,6 +66,7 @@ import {
   DREAM_URL_ENV,
   readDreamConfig,
 } from "./dream.js";
+import { findNarrowingPairs, formatNarrowingPairs } from "./narrowing.js";
 import {
   DEFAULT_DUPLICATE_THRESHOLD,
   DEFAULT_STALE_AGE_DAYS,
@@ -1258,6 +1259,8 @@ interface ConsolidateCliOptions {
   readonly staleDays?: string;
   readonly crossProject?: boolean;
   readonly related?: boolean;
+  readonly narrowing?: boolean;
+  readonly dryRun?: boolean;
   readonly includeGraphStale?: boolean;
 }
 
@@ -1288,6 +1291,15 @@ function runConsolidate(db: Database.Database, options: ConsolidateCliOptions, n
     throw new UsageError(
       "--cross-project is report-only -- there is no --apply path; widen scope yourself with the printed `mem edit --scope global` command"
     );
+  }
+  if (options.dryRun === true && options.narrowing !== true) {
+    throw new UsageError("--dry-run applies to --narrowing; the other passes already print before --apply writes");
+  }
+  if (options.narrowing === true) {
+    if (applied || stale || crossProject || related || options.threshold !== undefined || options.staleDays !== undefined) {
+      throw new UsageError("--narrowing is report-only and does not compose with --apply/--stale/--cross-project/--related/--threshold/--stale-days; a new explicit capture does the holding");
+    }
+    return formatNarrowingPairs(findNarrowingPairs(db));
   }
   if (crossProject) {
     return formatCrossProjectDuplicates(findCrossProjectDuplicates(db));
@@ -1628,7 +1640,7 @@ export function buildProgram(): Command {
           ...(options.why !== undefined ? { why: options.why } : {}),
           ...(options.path !== undefined ? { path: options.path } : {}),
         };
-        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount } = await withDb((db) =>
+        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds } = await withDb((db) =>
           captureExplicit(db, input)
         );
         const duplicateCount = supersededPendingDuplicateCount ?? 0;
@@ -1645,6 +1657,9 @@ export function buildProgram(): Command {
                   `)\n`
               : `remembered ${factNounPhrase(fact.kind)} ${fact.id}\n`
         );
+        if (narrowedIds !== undefined) {
+          process.stdout.write(`held ${narrowedIds.length} older preference${narrowedIds.length === 1 ? "" : "s"} contested as narrowed by this one: ${narrowedIds.join(", ")} (\`mem review\` resolves)\n`);
+        }
         await attachEmbeddingBestEffort(fact);
       })
     );
@@ -2600,6 +2615,8 @@ export function buildProgram(): Command {
       "--related",
       "Run the related pass instead: facts sharing topic terms below the duplicate threshold; --apply persists them to `fact_links`, no fact status ever changes"
     )
+    .option("--narrowing", "Run the narrowing pass instead: older preferences a newer one restricts or reverses; report only, ids and structure, no fact text")
+    .option("--dry-run", "With --narrowing, state explicitly that nothing is written (it never writes)")
     .option(
       "--include-graph-stale",
       "With --stale, also propose facts whose topic-graph neighbours are mostly already superseded -- opt-in, never widens the default --stale --apply set"
