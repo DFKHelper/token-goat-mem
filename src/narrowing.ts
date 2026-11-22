@@ -1,10 +1,11 @@
-/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms, not a near-restatement, and a cue the older text does not already carry. A pair then lands in one of two tiers. `hold` (the only tier a capture acts on) needs a user-sourced newer fact, a reversal cue (no longer, anymore, instead, rather than, no more), shared terms covering at least {@link HOLD_COVERAGE} of the OLDER fact's topic set, and no keep or still clause. `report` is everything else that has a cue and covers at least {@link REPORT_COVERAGE}: carve-out cues (except, unless, only, but not) usually refine a rule rather than reverse it, so they are listed by `mem consolidate --narrowing` for a human and never change a status. The hold is `contested` with `held_by` naming the newer fact (see `isNarrowingHold` in src/contradiction.ts), lifted only by `mem review`. */
+/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms, not a near-restatement, and a cue the older text does not already carry. A pair then lands in one of two tiers. `hold` (the only tier a capture acts on) needs a user-sourced newer fact, a reversal cue (no longer, anymore, instead, rather than, no more; never "no longer than", "no more than" or "instead of") in a clause that itself covers at least {@link HOLD_COVERAGE} of the OLDER fact's topic set, shared terms covering at least that much overall, no carve-out word anywhere in the newer text, and no keep or still clause. `report` is everything else that has a cue and covers at least {@link REPORT_COVERAGE}: carve-out cues (except, unless, only, but not) usually refine a rule rather than reverse it, so they are listed by `mem consolidate --narrowing` for a human and never change a status. The hold is `contested` with `held_by` naming the newer fact (see `isNarrowingHold` in src/contradiction.ts), lifted only by `mem review`. */
 
 import type Database from "better-sqlite3";
 
 import { comparabilityKey, jaccard, topicKeys } from "./consolidate.js";
 import { computeProjectIdentityGroups } from "./contradiction.js";
 import { insertAuditLog } from "./db.js";
+import { extractFacets } from "./facets.js";
 import { getFactById, listFacts, setFactStatus } from "./storage.js";
 import type { Fact } from "./types.js";
 
@@ -27,7 +28,27 @@ export const RESTATEMENT_JACCARD = 0.8;
 const CUE_TOKENS: ReadonlySet<string> = new Set(["only", "except", "unless", "instead", "anymore", "excluding", "exception"]);
 
 /** Two-token cues, joined by one space. */
-const CUE_PHRASES: readonly string[] = ["no longer", "no more", "rather than", "other than", "but not"];
+const CUE_PHRASES: readonly string[] = ["no longer", "no more", "rather than", "other than", "but not", "instead of"];
+
+/** Comparatives and substitutions that borrow a reversal word: "no longer than", "no more than" say how much, never that a rule stopped, and "instead of" names a substitute, so it is a carve-out cue only. */
+const NOT_A_CUE_AFTER: ReadonlyMap<string, string> = new Map([["no longer", "than"], ["no more", "than"], ["instead", "of"]]);
+
+/** Whether `phrase` occurs in the space-padded token string at least once, not followed by the word that turns it into a comparative or substitution. */
+function hasCue(joined: string, phrase: string): boolean {
+  const blocker = NOT_A_CUE_AFTER.get(phrase);
+  let from = joined.indexOf(` ${phrase} `);
+  while (from !== -1) {
+    const next = joined.slice(from + phrase.length + 2, joined.indexOf(" ", from + phrase.length + 2));
+    if (blocker === undefined || next !== blocker) {
+      return true;
+    }
+    from = joined.indexOf(` ${phrase} `, from + 1);
+  }
+  return false;
+}
+
+/** Word tokens that start a new clause when they stand between two others, so a cue in one clause is never scored with another clause's topics. */
+const CLAUSE_JOINERS: ReadonlySet<string> = new Set(["and", "but", "then", "while", "whereas", "also", "yet", "so"]);
 
 /** The cues that say the older rule stopped applying. Every other cue marks a carve-out, which leaves the older rule standing for what it does not except. */
 export const REVERSAL_CUES: ReadonlySet<string> = new Set(["no longer", "anymore", "instead", "rather than", "no more"]);
@@ -46,13 +67,52 @@ function words(text: string): string[] {
 export function narrowingCues(text: string): string[] {
   const tokens = words(text);
   const joined = ` ${tokens.join(" ")} `;
-  const cues = [...CUE_TOKENS].filter((cue) => tokens.includes(cue));
-  for (const phrase of CUE_PHRASES) {
-    if (joined.includes(` ${phrase} `)) {
-      cues.push(phrase);
+  return [...CUE_TOKENS, ...CUE_PHRASES].filter((cue) => hasCue(joined, cue));
+}
+
+/** Reversal phrases that open a clause of their own after a joiner ("... and no longer run lint"). */
+const LEADING_REVERSALS: readonly (readonly string[])[] = [["no", "longer"], ["no", "more"], ["rather", "than"]];
+
+/** Whether a reversal phrase starts at `tokens[index]`. */
+function startsReversal(tokens: readonly string[], index: number): boolean {
+  return LEADING_REVERSALS.some((phrase) => phrase.every((word, offset) => tokens[index + offset] === word));
+}
+
+/** The text split into clauses at sentence punctuation, commas, semicolons and colons, then at a joining word (and, but, then) only where it hands the sentence to a reversal: before a leading "no longer", "no more" or "rather than", or at every joiner when the sentence carries "instead" or "anymore". Splitting at every joiner would cut "every task and subtask" in two and drop a real reversal's coverage. limit: a joiner before any other cue shape stays inside the sentence's clause revisit-when: a false hold names such a pair. */
+function clausesOf(text: string): string[] {
+  const clauses: string[] = [];
+  for (const piece of text.split(/[.!?;:,\n]+/u)) {
+    const tokens = words(piece);
+    const trailing = tokens.includes("instead") || tokens.includes("anymore");
+    let current: string[] = [];
+    tokens.forEach((token, index) => {
+      if (CLAUSE_JOINERS.has(token) && current.length > 0 && (trailing || startsReversal(tokens, index + 1))) {
+        clauses.push(current.join(" "));
+        current = [];
+      } else {
+        current.push(token);
+      }
+    });
+    if (current.length > 0) {
+      clauses.push(current.join(" "));
     }
   }
-  return cues;
+  return clauses;
+}
+
+/** Whether some clause of `newerText` carries a reversal cue and itself covers at least {@link HOLD_COVERAGE} of the older text's topic set. Topics from any other clause do not count. */
+function reversalClauseCoversOlder(newerText: string, olderText: string): boolean {
+  const olderTopics = new Set(extractFacets(olderText).topics);
+  if (olderTopics.size === 0) {
+    return false;
+  }
+  return clausesOf(newerText).some((clause) => {
+    if (!narrowingCues(clause).some((cue) => REVERSAL_CUES.has(cue))) {
+      return false;
+    }
+    const shared = extractFacets(clause).topics.filter((topic) => olderTopics.has(topic));
+    return shared.length / olderTopics.size >= HOLD_COVERAGE;
+  });
 }
 
 /** Whether `text` says to keep or still apply something. */
@@ -110,8 +170,13 @@ export function evaluateNarrowing(newer: Fact, older: Fact, newerTopics: Readonl
   if (cues.length === 0) {
     return null;
   }
+  const carvesOut = narrowingCues(newer.text).some((cue) => !REVERSAL_CUES.has(cue));
   const holds =
-    newer.source_type === "user" && coverage >= HOLD_COVERAGE && cues.some((cue) => REVERSAL_CUES.has(cue)) && !hasKeepClause(newer.text);
+    newer.source_type === "user" &&
+    coverage >= HOLD_COVERAGE &&
+    !carvesOut &&
+    !hasKeepClause(newer.text) &&
+    reversalClauseCoversOlder(newer.text, older.text);
   return { older, newer, tier: holds ? "hold" : "report", sharedTopics, coverage, cues };
 }
 

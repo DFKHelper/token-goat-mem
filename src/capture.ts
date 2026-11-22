@@ -1443,11 +1443,14 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
         factId: promoted.id,
         detail: `restated ${factNounPhrase(promoted.kind)} (scope=${promoted.scope}); ${refreshedFields.join("; ")}`,
       });
+      // The promoted row is now an active user fact like a freshly stored one, so it narrows older preferences too, inside this transaction.
+      const narrowedByPromotion = applyNarrowingForCapture(db, promoted);
       return {
         fact: promoted,
         reaffirmed: true,
         promotedFromPending: true,
         supersededPendingDuplicateCount: duplicates.length,
+        ...(narrowedByPromotion.length === 0 ? {} : { narrowedIds: narrowedByPromotion }),
       };
     }
 

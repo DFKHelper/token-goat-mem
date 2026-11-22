@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 
-import { captureExplicit } from "../src/capture.js";
+import { captureExplicit, captureSuggested } from "../src/capture.js";
 import { topicKeys } from "../src/consolidate.js";
 import { detectContradictions, getGroundTruthFacts, isNarrowingHold, resolveContradictions } from "../src/contradiction.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
@@ -13,7 +13,9 @@ import {
   evaluateNarrowing,
   findNarrowingPairs,
   hasKeepClause,
+  HOLD_COVERAGE,
   holdNarrowed,
+  MIN_SHARED_TOPICS,
   narrowingCues,
   NARROWING_EVENT,
   REVERSAL_CUES,
@@ -87,7 +89,7 @@ function evaluate(
   return evaluateNarrowing(newer, older, newerTopics, olderTopics);
 }
 
-const REVERSAL_TEXT = "Use pnpm instead of npm for installs.";
+const REVERSAL_TEXT = "No longer use npm for installs.";
 const CARVE_TEXT = "Use pnpm except in the docs folder.";
 const OLDER_TEXT = "Use npm for installs.";
 
@@ -230,6 +232,56 @@ describe("findNarrowingPairs: must not hold", () => {
   });
 });
 
+describe("a reversal cue holds only through a clause that covers the older rule (HAND-DERIVED fixtures)", () => {
+  const NPM_RULE = "Use npm for package installs.";
+
+  function neverHolds(newerText: string): void {
+    const older = seed(NPM_RULE, T_OLD);
+    seed(newerText, T_NEW);
+    expect(pairsFor("hold")).toEqual([]);
+    const result = captureExplicit(db, { text: newerText, kind: "preference", root });
+    expect(result.narrowedIds).toBeUndefined();
+    expect(getFactById(db, older.id)?.status).toBe("active");
+  }
+
+  it("sends a reversal that carries a carve-out word to report (B1 verbatim, carve-out)", () => {
+    neverHolds("No longer use npm for package installs except in legacy projects.");
+    expect(pairsFor("report")).toHaveLength(1);
+  });
+
+  it("sends a reversal clause about another topic to report (B1 verbatim, unrelated clause)", () => {
+    neverHolds("Use npm for package installs. No longer run lint before commits.");
+    expect(pairsFor("report")).toHaveLength(1);
+  });
+
+  it("does not read a cue in a clause joined by and, but or a comma as covering the older rule", () => {
+    neverHolds("Use npm for package installs and no longer run lint before commits.");
+  });
+
+  it.each([
+    ["no longer than", "Print npm package install logs no longer than ten lines."],
+    ["no more than", "Allow npm package installs no more than twice a day."],
+  ])("never reads the comparative %s as a reversal cue (N1)", (_phrase, newerText) => {
+    expect(narrowingCues(newerText)).toEqual([]);
+    seed(NPM_RULE, T_OLD);
+    seed(newerText, T_NEW);
+    expect(pairsFor()).toEqual([]);
+  });
+
+  it("never reads instead of as a reversal cue, only as a carve-out (N1)", () => {
+    expect(narrowingCues("Use pnpm in CI instead of npm.")).toEqual(["instead of"]);
+    expect(narrowingCues("Use pnpm; use a cache instead.")).toEqual(["instead"]);
+    neverHolds("Use pnpm for package installs in CI instead of npm.");
+    expect(pairsFor("report")).toHaveLength(1);
+  });
+
+  it("still holds a plain reversal whose own clause covers the older rule", () => {
+    const older = seed(NPM_RULE, T_OLD);
+    const newer = seed("No longer use npm for package installs.", T_NEW);
+    expect(pairsFor("hold")).toEqual([`${older.id}>${newer.id}`]);
+  });
+});
+
 describe("evaluateNarrowing: each rule alone", () => {
   it("needs the newer fact to be newer, by parsed time", () => {
     expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4), { newerAt: T_OLD, olderAt: T_NEW })).toBeNull();
@@ -313,11 +365,28 @@ describe("captureExplicit holds only the hold tier", () => {
     expect(getFactById(db, older.id)?.status).toBe("active");
   });
 
-  it("holds nothing for a compatible capture", () => {
+  it("holds nothing for a compatible capture that clears both overlap gates and has a reversal cue in an unrelated clause", () => {
     const older = seed("Keep commit subjects under fifty characters in the imperative mood.", T_OLD);
-    const result = captureExplicit(db, { text: "Wrap commit bodies at seventy two characters and explain why only, never how.", kind: "preference", root });
+    const text = "Write commit subjects in the imperative mood under fifty characters. No longer run the linter before pushing.";
+    const result = captureExplicit(db, { text, kind: "preference", root });
+    const pair = findNarrowingPairs(db).find((candidate) => candidate.older.id === older.id);
+    expect(pair?.tier).toBe("report");
+    expect(pair?.sharedTopics.length).toBeGreaterThanOrEqual(MIN_SHARED_TOPICS);
+    expect(pair?.coverage).toBeGreaterThanOrEqual(HOLD_COVERAGE);
     expect(result.narrowedIds).toBeUndefined();
     expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+
+  it("narrows when a pending suggestion of the reversal is promoted by remembering it (S1)", () => {
+    const older = seed(BROAD, T_OLD);
+    const suggested = captureSuggested(db, { text: REVERSED, kind: "preference", root });
+    expect(suggested.fact.status).toBe("pending");
+    const result = captureExplicit(db, { text: REVERSED, kind: "preference", root });
+    expect(result.promotedFromPending).toBe(true);
+    expect(result.narrowedIds).toEqual([older.id]);
+    const held = getFactById(db, older.id);
+    expect(held?.status).toBe("contested");
+    expect(held?.held_by).toBe(result.fact.id);
   });
 
   it("holds nothing when the capture is a reaffirmation of the older fact", () => {
