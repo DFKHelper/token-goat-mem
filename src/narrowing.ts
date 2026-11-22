@@ -101,18 +101,18 @@ function clausesOf(text: string): string[] {
   return clauses;
 }
 
-/** Whether some clause of `newerText` carries a reversal cue and itself covers at least {@link HOLD_COVERAGE} of the older text's topic set. Topics from any other clause do not count. */
+/** Whether every clause of `olderText` that carries topics is covered, at least {@link HOLD_COVERAGE} of its topic set, by one reversal clause of `newerText`; topics from any other newer clause do not count. A clause of the older rule the reversal never reaches ("use pnpm for installs" beside "no longer run lint and tests") is a rule the user never withdrew, so one uncovered clause sends the pair to report (Ruling 67). An older clause with no topics cannot be covered by anything, so it too fails the check. */
 function reversalClauseCoversOlder(newerText: string, olderText: string): boolean {
-  const olderTopics = new Set(extractFacets(olderText).topics);
-  if (olderTopics.size === 0) {
+  const olderClauses = clausesOf(olderText);
+  if (olderClauses.length === 0) {
     return false;
   }
-  return clausesOf(newerText).some((clause) => {
-    if (!narrowingCues(clause).some((cue) => REVERSAL_CUES.has(cue))) {
-      return false;
-    }
-    const shared = extractFacets(clause).topics.filter((topic) => olderTopics.has(topic));
-    return shared.length / olderTopics.size >= HOLD_COVERAGE;
+  const reversals = clausesOf(newerText)
+    .filter((clause) => narrowingCues(clause).some((cue) => REVERSAL_CUES.has(cue)))
+    .map((clause) => new Set(extractFacets(clause).topics));
+  return olderClauses.every((olderClause) => {
+    const olderTopics = new Set(extractFacets(olderClause).topics);
+    return olderTopics.size > 0 && reversals.some((topics) => [...topics].filter((topic) => olderTopics.has(topic)).length / olderTopics.size >= HOLD_COVERAGE);
   });
 }
 

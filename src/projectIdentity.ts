@@ -270,7 +270,7 @@ export function isBoundToRoot(fact: Fact, root: string): boolean {
   return isInsideOrEqual(scopeRoot, normalizedRoot);
 }
 
-/** Whether every checkout that recalls `held` also recalls `holder`, judged from the two facts' stored scope binding alone (no filesystem read), so a hold is placed only where the newer rule is visible wherever the older one is. A global holder covers everything and nothing narrower covers a global fact; a project fact with a repository identity is recalled by every checkout of that repository, so the holder must carry the same identity, and one without an identity is recalled by its own root only, so the holder must share that root; a path holder is recalled at every root containing it, so it covers a path fact only when it sits at or inside that fact's root. limit: a checkout whose remote changed after capture may recall by path alone, revisit-when: a hold is seen released or kept wrongly there. */
+/** Whether every checkout that recalls `held` also recalls `holder`, judged from the two facts' stored scope binding alone (no filesystem read), so a hold is placed only where the newer rule is visible wherever the older one is. A global holder covers everything and nothing narrower covers a global fact; a project fact with a repository identity is recalled by every checkout of that repository, so the holder must carry the same identity, and one without an identity is recalled by its own root only, so the holder must share that root; a path fact is recalled at a root containing its binding and, with context files, for a file inside its binding, so a path holder covers it only when both bindings are the same path: a holder inside the held root misses a context file outside it, and a holder above misses the held root itself. limit: a checkout whose remote changed after capture may recall by path alone, revisit-when: a hold is seen released or kept wrongly there. */
 export function recallScopeCovers(holder: Fact, held: Fact): boolean {
   if (holder.scope === "global") {
     return true;
@@ -284,7 +284,7 @@ export function recallScopeCovers(holder: Fact, held: Fact): boolean {
     return false;
   }
   if (held.scope === "path") {
-    return isInsideOrEqual(normalizePath(resolve(holderRoot)), normalizePath(resolve(heldRoot)));
+    return normalizePath(resolve(holderRoot)) === normalizePath(resolve(heldRoot));
   }
   const heldRepo = held.scopeRepo ?? null;
   if (heldRepo !== null) {

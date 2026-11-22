@@ -826,9 +826,9 @@ export function isCodified(fact: Fact): boolean {
   return typeof fact.codified_by === "string" && fact.codified_by.trim().length > 0;
 }
 
-/** Whether recall would still surface `holder`, the fact a narrowing hold names: not codified into a rule file and not anchor-`contradicted` (an expired `valid-until` is the case this exists for). The one definition both recall gates and the persisted release (src/reviewActions.ts) use, so the in-memory and stored verdicts cannot drift. */
+/** Whether recall would still surface `holder`, the fact a narrowing hold names: not codified into a rule file, bound to the root being recalled (a holder recall at that root never surfaces would withhold the older fact with no replacement) and not anchor-`contradicted` (an expired `valid-until` is the case this exists for). The one definition both recall gates and the persisted release (src/reviewActions.ts) use, so the in-memory and stored verdicts cannot drift. */
 export function holderStillRecalled(holder: Fact, root: string, anchorDeadline?: number, anchorCacheStore?: AnchorCacheStore): boolean {
-  return !isCodified(holder) && evaluateFactFreshness(holder, root, anchorDeadline, undefined, anchorCacheStore) !== "contradicted";
+  return !isCodified(holder) && isBoundToRoot(holder, root) && evaluateFactFreshness(holder, root, anchorDeadline, undefined, anchorCacheStore) !== "contradicted";
 }
 
 /** The correctness gate `retrieve()` applies before ranking, extracted so another consumer of the live store -- today only `mem dream`'s premise pool -- can filter to facts mem would actually assert without reimplementing contradiction resolution and freshness evaluation by hand. `facts` may be the full store contents (this does its own status filtering, same as `retrieve()`). Excludes: `superseded`, `pending`, `contested`, and contradiction losers (mirrors `contradictionFromStatus`'s "withheld" outcomes), plus anything anchor-`contradicted` against `root`. `unverified` is not grounds for exclusion here either -- only `contradicted` is. */

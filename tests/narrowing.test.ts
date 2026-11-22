@@ -280,6 +280,23 @@ describe("a reversal cue holds only through a clause that covers the older rule 
     const newer = seed("No longer use npm for package installs.", T_NEW);
     expect(pairsFor("hold")).toEqual([`${older.id}>${newer.id}`]);
   });
+
+  // HAND-DERIVED (F1, Ruling 67): the older rule has three clauses and the reversal reaches two of them, so the third must stay recalled.
+  it("reports, never holds, an older rule whose reversal leaves one of its clauses uncovered (F1)", () => {
+    const older = seed("Run lint, run tests, use pnpm for installs.", T_OLD);
+    const newer = seed("No longer run lint and tests.", T_NEW);
+    expect(pairsFor("hold")).toEqual([]);
+    expect(pairsFor("report")).toEqual([`${older.id}>${newer.id}`]);
+    const result = captureExplicit(db, { text: "No longer run lint and tests.", kind: "preference", root });
+    expect(result.narrowedIds).toBeUndefined();
+    expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+
+  it("still holds a one-clause older rule that the reversal fully covers (F1 near miss)", () => {
+    const older = seed("Run lint and tests.", T_OLD);
+    const newer = seed("No longer run lint and tests.", T_NEW);
+    expect(pairsFor("hold")).toEqual([`${older.id}>${newer.id}`]);
+  });
 });
 
 describe("evaluateNarrowing: each rule alone", () => {

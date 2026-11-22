@@ -8,7 +8,9 @@ import Database from "better-sqlite3";
 import { captureExplicit } from "../src/capture.js";
 import { resolveDbPath } from "../src/db.js";
 import { importFromJson } from "../src/exportImport.js";
+import { LATEST_SCHEMA_VERSION } from "../src/migrations.js";
 import { findNarrowingPairs, holdNarrowed } from "../src/narrowing.js";
+import { recallScopeCovers } from "../src/projectIdentity.js";
 import { retrieve } from "../src/retrieval.js";
 import { deleteFact, getFactById, insertFact, listFacts, openStorage, setFactStatus, updateFact } from "../src/storage.js";
 import type { Fact } from "../src/types.js";
@@ -258,6 +260,32 @@ describe("mem consolidate --narrowing --dry-run opens the store read-only (S3)",
   });
 });
 
+describe("N4: mem consolidate --narrowing on a version-6 store (HAND-DERIVED fixture; the claimed raw SQL error did not reproduce)", () => {
+  it("reports the pair without migrating, throwing or touching a byte, and nothing else on the way", async () => {
+    withStore((db) => {
+      insertFact(db, { text: BROAD, kind: "preference", scope: "global", source_type: "user", captured_at: T_OLD });
+      insertFact(db, { text: REVERSED, kind: "preference", scope: "global", source_type: "user", captured_at: T_NEW });
+    });
+    const dbPath = resolveDbPath();
+    const legacy = new Database(dbPath, { fileMustExist: true });
+    try {
+      legacy.exec("ALTER TABLE facts DROP COLUMN held_by");
+      legacy.pragma("user_version = 6");
+      legacy.pragma("wal_checkpoint(TRUNCATE)");
+    } finally {
+      legacy.close();
+    }
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThan(6);
+    const bytesBefore = readFileSync(dbPath);
+    const result = await runCli(["consolidate", "--narrowing", "--dry-run"]);
+    expect(result.exitCode ?? 0).toBe(0);
+    expect(result.stderr).not.toContain("no such column");
+    expect(result.stdout).toContain("tier=hold");
+    expect(readFileSync(dbPath).equals(bytesBefore)).toBe(true);
+    expect(readUserVersion(dbPath)).toBe(6);
+  });
+});
+
 function readUserVersion(dbPath: string): number {
   const handle = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
@@ -314,5 +342,67 @@ describe("report order is oldest first by parsed capture time, ids breaking ties
         expect(order.indexOf(tied.id)).toBeLessThan(order.indexOf(earlier.id));
       }
     });
+  });
+});
+
+describe("F2: a hold is withheld only where its holder is recalled too (HAND-DERIVED fixtures)", () => {
+  const HELD_ROOT = join(tmpdir(), "mem-f2-held-root");
+  const INNER = join(HELD_ROOT, "pkg");
+  const OTHER_ROOT = join(tmpdir(), "mem-f2-other-root");
+
+  function pathFact(text: string, at: string, scopeRoot: string): Fact {
+    return withStore((db) => insertFact(db, { text, kind: "preference", scope: "path", scopeRoot, source_type: "user", captured_at: at }));
+  }
+
+  function hold(heldId: string, holderId: string): void {
+    withStore((db) => setFactStatus(db, heldId, "contested", { heldBy: holderId }));
+  }
+
+  // Two path facts at different roots never share a comparability group, so the capture path cannot reach this verdict for them; an imported or rescoped store can, and the predicate is the one place that decides it.
+  function tierOf(held: Fact, holder: Fact): string {
+    return recallScopeCovers(holder, held) ? "hold" : "report";
+  }
+
+  it("does not hold through a path holder that sits inside the held fact's root (context-files recall misses it)", () => {
+    const held = pathFact(BROAD, T_OLD, HELD_ROOT);
+    const holder = pathFact(REVERSED, T_NEW, INNER);
+    expect(tierOf(held, holder)).toBe("report");
+  });
+
+  it("still holds through a path holder with the same scope root", () => {
+    const held = pathFact(BROAD, T_OLD, HELD_ROOT);
+    const holder = pathFact(REVERSED, T_NEW, HELD_ROOT);
+    expect(tierOf(held, holder)).toBe("hold");
+  });
+
+  it("does not hold through a path holder above the held fact's root (root-mode recall at the held root misses it)", () => {
+    const held = pathFact(BROAD, T_OLD, INNER);
+    const holder = pathFact(REVERSED, T_NEW, HELD_ROOT);
+    expect(tierOf(held, holder)).toBe("report");
+  });
+
+  it("releases a stored hold on a context-files recall that holds the held file but not the holder", async () => {
+    const held = pathFact(BROAD, T_OLD, HELD_ROOT);
+    const holder = pathFact(REVERSED, T_NEW, INNER);
+    hold(held.id, holder.id);
+    const recalled = await runCli(["recall", "--hint-format", "--root", HELD_ROOT, "--context-files", join(HELD_ROOT, "src", "a.ts")]);
+    expect(recalled.exitCode ?? 0).toBe(0);
+    expect(recalled.stdout).toContain(held.id);
+    expect(recalled.stdout).not.toContain(holder.id);
+  });
+
+  it("releases a stored hold on a CLI recall at a root the holder is not bound to, and keeps it where the holder is bound", async () => {
+    const held = withStore((db) => insertFact(db, { text: BROAD, kind: "preference", scope: "global", source_type: "user", captured_at: T_OLD }));
+    const holder = withStore((db) =>
+      insertFact(db, { text: REVERSED, kind: "preference", scope: "project", scopeRoot: HELD_ROOT, source_type: "user", captured_at: T_NEW })
+    );
+    hold(held.id, holder.id);
+    const facts = withStore((db) => listFacts(db, { status: ["active", "pinned", "contested"] }));
+    const query = "smallest model for every task";
+    const elsewhere = await retrieve(facts, { query, root: OTHER_ROOT, restrictToRoot: true, hintFormat: true });
+    expect(elsewhere.results.map((result) => result.fact.id)).toContain(held.id);
+    const there = await retrieve(facts, { query, root: HELD_ROOT, restrictToRoot: true, hintFormat: true });
+    expect(there.results.map((result) => result.fact.id)).toContain(holder.id);
+    expect(there.results.map((result) => result.fact.id)).not.toContain(held.id);
   });
 });
