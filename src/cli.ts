@@ -2023,6 +2023,7 @@ export function buildProgram(): Command {
             ...(options.stable === true ? { stable: true } : {}),
             ...(hintStyle !== "full" ? { hintStyle } : {}),
             ...(sessionId !== undefined ? { sessionId } : {}),
+            ...(envelope.model !== undefined ? { model: envelope.model } : {}),
             ...(options.delta === true && sessionId !== undefined ? { delta: true } : {}),
           };
           // The hook path sends the memory block once per context window: a session start or a compaction opens one, its first prompt sends the block, and later prompts send nothing because the block is already in the host's context.

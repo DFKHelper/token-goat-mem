@@ -10,6 +10,7 @@ import {
   createBufferedAnchorCacheStore,
   getEmbeddingMeta,
   getEntityOverlapForQuery,
+  getHeldInCounts,
   getUsefulnessCounts,
   insertRecallLog,
   listSurfacedFactIds,
@@ -21,6 +22,7 @@ import {
   type BufferedAnchorVerdict,
 } from "./storage.js";
 import { resolveDbPath, type OpenDbOptions } from "./db.js";
+import { hashFactText } from "./factText.js";
 import { getGraphScoresForQuery } from "./factgraph.js";
 import { planEmbeddingRanking } from "./embeddings.js";
 import type { HookOutcomeKind } from "./hookOutcomes.js";
@@ -197,6 +199,8 @@ export interface HintFormatOptions {
   readonly hintStyle?: "full" | "terse" | undefined;
   /** Identifier of the consumer session this response is for (a hook's `session_id`). When set, the ids of the facts actually emitted are recorded in `recall_log` best-effort -- a failure to log never fails the recall -- so a later `delta` call for the same session can leave them out. `stable` has no bearing on this: it only reorders output. `facts.last_surfaced_at` is stamped for the emitted ids regardless of whether `sessionId` is set (only `recall_log` cares): a fact does not need a session id or a `recall_log` row to count as having been surfaced. Nothing is stamped when the budget blew (an empty response surfaced nothing). */
   readonly sessionId?: string | undefined;
+  /** The model id from a SessionStart hook payload (`HookEnvelope.model`), written to `recall_log.model` for the rows this response logs. Absent on every other event, which stores null. */
+  readonly model?: string | undefined;
   /** When `true`, omits every fact already logged as surfaced to `sessionId` *that does not match the current query* (retrieval score of exactly zero), and marks the header `delta=1`. A fact that scores non-zero is always sent, however many times this session has seen it: the host may have compacted it out of context since, and a genuine hit belongs in context every time it is asked for. A `status="pinned"` fact is never suppressed at all, whatever it scores -- see `PINNED_RESERVE`. Requires `sessionId`; the CLI enforces that pairing, and this function treats `delta` without a session id as a plain full response (it cannot know what was already sent). Applied before the per-kind caps, so a session drains the next-best unseen facts rather than receiving an empty block as soon as the top-ranked ones have all been sent once. The recall log itself still records every emitted fact: it is an audit of what was sent, and the decision to re-send lives here, not there. */
   readonly delta?: boolean | undefined;
   /** Test override for the soft time budget in {@link RETRIEVAL_BUDGET_MS}, in milliseconds. Budget exhaustion is wall-clock-driven, which makes it the one behaviour here a test cannot pin without control of the clock: a machine slow enough to blow the budget returns an empty hint set, so an assertion about *which* facts came back becomes an assertion about how busy the runner was. Passing a large value takes it out of the picture; passing 0 forces it, so the exhausted path can be tested on purpose rather than only by accident on a slow machine. */
@@ -324,6 +328,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   let allFacts: Fact[];
   let alreadySurfaced: ReadonlySet<string> = new Set();
   let usefulness: ReadonlyMap<string, { surfaced: number; used: number }>;
+  let heldIn: ReadonlyMap<string, { projects: number; hosts: number }>;
   let entityOverlap: ReadonlyMap<string, number>;
   let graphScores: ReadonlyMap<string, number>;
   let anchorCacheSnapshot: ReadonlyMap<string, { verdict: AnchorVerdict; witness: string | null }>;
@@ -343,6 +348,14 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
     allFacts = queryAllFacts(db, embeddingBackend !== null);
     // One grouped query on the connection already open, not a second `openStorage`: this path runs inside a ~150ms hard budget and a second WAL open plus schema migration is the kind of cost that turns a healthy response into a truncated one.
     usefulness = getUsefulnessCounts(db);
+    // One grouped query on the same connection and budget; re-keyed from text hash to the fact ids that display it, anchorless preferences only (the one case whose line says only "unverified").
+    const heldByHash = getHeldInCounts(db);
+    heldIn = new Map(
+      allFacts.flatMap((fact): Array<[string, { projects: number; hosts: number }]> => {
+        const held = fact.kind === "preference" && fact.anchor === null ? heldByHash.get(hashFactText(fact.text)) : undefined;
+        return held === undefined ? [] : [[fact.id, held]];
+      })
+    );
     // On the same open connection, for the same budget reason. One indexed lookup per identifier in the query and none at all when it has none, so the ~150ms budget is safe: this is the path where the ranking matters most, since an agent gets one shot at the context it is handed and never sees the facts that ranked below the cap.
     entityOverlap = getEntityOverlapForQuery(db, options.query ?? "");
     // Bounded by `entityOverlap` itself: `getGraphScoresForQuery` returns empty immediately for a query naming no entity (the common case, since `entityOverlap` above already paid for that check), and a query that *does* name something walks at most two hops of grouped, indexed queries -- no per-fact loop, on the connection already open, within this same ~150ms budget.
@@ -377,6 +390,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
     includeDisplayCta: protocolVersion === 1,
     // Past `mem used` confirmations, fused as a third RRF rank list. Note this changes the meaning of a zero score for the `--delta` filter below only in the direction that filter already tolerates from the embedding list: once any auxiliary list is non-empty, fusion runs and no ranked fact scores exactly 0, so a store with usefulness data suppresses less rather than suppressing something it should have re-sent. On a store nobody has run `mem used` against -- every install until someone does -- the list is empty and the scores are unchanged.
     usefulness,
+    ...(heldIn.size > 0 ? { heldIn } : {}),
     // The signal BM25 structurally cannot carry: stemming reduces `src/retrieval.ts` to `src`/`retriev`/`ts`, so a fact naming that file scored no higher than one merely using those three words. Empty whenever the query names no identifier, so it cannot vote on a query it has no signal for.
     ...(entityOverlap.size > 0 ? { entityOverlap } : {}),
     // Fourth RRF rank list, fused only when non-empty (see `RetrievalOptions.graphScores`): absent on every query that names no entity, which keeps ranking byte-identical to today for the common case this budget exists to protect.
@@ -388,7 +402,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   const recordEmission = (factIds: readonly string[], openOptions: OpenDbOptions = {}): void => {
     if (sessionId !== undefined) {
       // Logs to `recall_log` and stamps `facts.last_surfaced_at` together, in one transaction. `stable` is deliberately not consulted here: it is an output-ordering override, and a fact emitted under it was emitted -- suppressing the log would make `--delta` repeat facts the consumer already holds and make `mem used` report them as never surfaced.
-      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions);
+      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions, options.model);
     } else {
       // No session id to log a `recall_log` row against: still stamp the durable mark so stale-supersede never treats an emitted fact as never-surfaced.
       markSurfaced(options.dbPath ?? resolveDbPath(), factIds, now, anchorCacheStore.buffer, openOptions);
@@ -474,7 +488,8 @@ function recordSurfaced(
   factIds: readonly string[],
   now: Date,
   anchorVerdicts: ReadonlyMap<string, BufferedAnchorVerdict>,
-  openOptions: OpenDbOptions
+  openOptions: OpenDbOptions,
+  model?: string
 ): void {
   if (factIds.length === 0 && anchorVerdicts.size === 0) {
     return;
@@ -482,7 +497,7 @@ function recordSurfaced(
   try {
     const db = openStorage(dbPath, openOptions);
     try {
-      insertRecallLog(db, sessionId, factIds, now.toISOString());
+      insertRecallLog(db, sessionId, factIds, now.toISOString(), model ?? null);
       persistAnchorVerdicts(db, anchorVerdicts);
     } finally {
       db.close();

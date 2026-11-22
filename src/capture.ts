@@ -10,6 +10,7 @@ import { insertAuditLog, listAuditLogForFact, STAMPED_REF_DETAIL_MARKER, SUPERSE
 import { applyNarrowingForCapture } from "./narrowing.js";
 import { resolveProjectIdentity } from "./projectIdentity.js";
 import { isBoundToRoot } from "./projectIdentity.js";
+import { resolveCaptureContext } from "./captureContext.js";
 import {
   factsByTextHash,
   findReaffirmableFact,
@@ -1103,6 +1104,10 @@ export interface CaptureExplicitInput {
   readonly path?: string;
   /** Further text that belongs to the fact as it will be stored and is read for credential keywords only (never scanned for secrets, never stored): the whole turn or document section a derived candidate was pulled from, or the rest of a fact being edited. */
   readonly screenContext?: string;
+  /** The host the caller read from a real payload field. Omitted means "detect from the environment" (`detectCaptureHost`). */
+  readonly capturedHost?: string;
+  /** The model id the caller read from a real hook payload field. Never inferred: omitted stores null. */
+  readonly capturedModel?: string;
 }
 
 export interface CaptureSuggestedInput extends CaptureExplicitInput {
@@ -1319,6 +1324,14 @@ function applyOptionalFields(
   if (scopeRepo !== null) {
     target.scopeRepo = scopeRepo;
   }
+  // The one place both capture paths (explicit and suggested, so `mem remember`, `mem suggest`, `mem scan-session`, `mem import --from-md`) converge before `writeFact`.
+  const context = resolveCaptureContext(root, {
+    ...(input.capturedHost !== undefined ? { host: input.capturedHost } : {}),
+    ...(input.capturedModel !== undefined ? { model: input.capturedModel } : {}),
+  });
+  target.captured_host = context.host;
+  target.captured_model = context.model;
+  target.captured_project = context.project;
 }
 
 /** Repository identity to record as a fact's `scopeRepo` for the given scope/root, or null when `scope` never carries one -- every scope but `project` (`path` facts bind to a file rather than to a project, and `global` facts are in scope everywhere already) -- or when no identity is available for `root`, the common case outside a repository with a remote (src/projectIdentity.ts). Recorded alongside `scopeRoot`, never instead of it: the path stays the primary binding (and the anchor evaluation root), and the identity only widens which roots can also claim the fact. Factored out of `applyOptionalFields` so `mem edit --scope` (src/cli.ts) can recompute `scopeRepo` the same way capture does when a fact's scope binding changes, instead of leaving it stuck at whatever identity it held under the fact's previous scope/root. */

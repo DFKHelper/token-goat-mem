@@ -61,6 +61,8 @@ export interface RetrievalOptions {
   readonly includeDisplayCta?: boolean;
   /** Controls `display`'s verbosity. `"full"` (default) is today's exact format: the full-word kind label (`decision`, `correction`; `pref`/`fact` were already short) plus, when `includeDisplayCta` allows it, the trailing CTA. `"terse"` drops the CTA unconditionally (the caller is assumed to already know the follow-up commands) and shortens every kind label to its 4-character wire tag (`pref`/`dec`/`fact`/`corr`, matching integration-seam.ts's `PROTOCOL_KIND_TAG`) for a single-line-per-fact recall a human can scan quickly. It also elides a body past `TERSE_TEXT_BUDGET`, marking the elision and naming `mem show <id>` -- without that, a `MAX_TEXT_LENGTH` fact made a 500-character "terse" line and the style delivered nothing it promised. `"full"` never elides. */
   readonly hintStyle?: "full" | "terse";
+  /** How widely each anchorless preference holds, by fact id (`storage.getHeldInCounts`, keyed by text hash and re-keyed by the caller). A fact absent from the map, or with both counts 0, gets today's display byte for byte. */
+  readonly heldIn?: ReadonlyMap<string, HeldIn>;
   /** Per-fact recall bookkeeping (`storage.getUsefulnessCounts`): how often each fact was surfaced and how often someone confirmed that surfacing useful via `mem used`. Omitted = no usefulness signal, which is exactly today's ranking. Fused as a third RRF rank list rather than applied as a score multiplier, and that is the whole point of carrying counts here instead of a precomputed boost factor. RRF is rank-based and therefore scale-free; BM25 scores are unbounded and corpus-dependent, so a multiplier or an absolute "useful enough" threshold tuned against a 40-fact store drifts silently as the store grows and starts either swamping relevance or vanishing under it. `applyKindBoost` in this file has exactly that flaw and is not the pattern to copy. A fact absent from this map contributes nothing, the same way a missing id already behaves in `reciprocalRankFusion` -- so a never-surfaced fact is neither rewarded nor punished, which is the only honest reading of "no feedback yet". With a non-empty query this is a tiebreaker among facts the query has evidence for (lexical, entity, graph, or a top embedding hit), never evidence itself: a useful fact the query has nothing to do with does not vote. An empty query applies it unfiltered. */
   readonly usefulness?: ReadonlyMap<string, { surfaced: number; used: number }>;
   /** Entity facets a fact must carry to survive, matched case-insensitively against {@link factEntityKeys}. Repeated values AND together: `["src/cli.ts", "--hint-format"]` keeps only facts mentioning both. Empty or omitted = no entity filtering. A filter here rather than a narrower candidate pool, for the reason spelled out on {@link epochAfter} and {@link restrictToRoot}: `retrieve` resolves contradictions across its whole input pool before any filter runs, and `resolveContradictions`'s reinstatement pass reads the absence of a rival as "nothing is left to contest this fact" and un-contests it. An entity-narrowed pool is exactly the shape that separates two rivals -- the losing fact often words the same claim with a different identifier -- so pre-filtering would surface a genuinely contested fact as clean ground truth. */
@@ -644,7 +646,8 @@ function buildDisplay(
   freshness: AnchorVerdict,
   contradiction: ContradictionOutcome,
   includeCta: boolean = true,
-  terse: boolean = false
+  terse: boolean = false,
+  held?: HeldIn
 ): string {
   const label = terse ? TERSE_KIND_LABEL[fact.kind] : KIND_LABEL[fact.kind];
   // Once, above every branch: the body is the same string in all seven of them, and eliding at each return would leave the next branch added here the one that quietly emits 500 characters. The reason rides on the body so every branch carries it; terse mode drops it with the rest of the ceremony, since a terse line is a budget-bound reminder, not the place a decision is argued.
@@ -674,7 +677,28 @@ function buildDisplay(
   }
 
   const month = fact.captured_at.slice(0, 7);
-  return withCta(`stored ${label} (unverified, ${month}): ${body}`, `verify; ${showCommand}`);
+  const heldSuffix = fact.kind === "preference" && fact.anchor === null ? heldInSuffix(held) : "";
+  return withCta(`stored ${label} (unverified, ${month}${heldSuffix}): ${body}`, `verify; ${showCommand}`);
+}
+
+/** How widely a statement holds, as a display clause, or `""` when nothing is known. A dimension with no known value is left out rather than printed as 0: "held in 0 projects" would read as a measurement. */
+export interface HeldIn {
+  readonly projects: number;
+  readonly hosts: number;
+}
+
+function heldInSuffix(held: HeldIn | undefined): string {
+  if (held === undefined) {
+    return "";
+  }
+  const parts: string[] = [];
+  if (held.projects > 0) {
+    parts.push(`${held.projects} project${held.projects === 1 ? "" : "s"}`);
+  }
+  if (held.hosts > 0) {
+    parts.push(`${held.hosts} host${held.hosts === 1 ? "" : "s"}`);
+  }
+  return parts.length === 0 ? "" : `; held in ${parts.join(" / ")}`;
 }
 
 function applyKindBoost(fact: Fact, score: number): number {
@@ -976,7 +1000,8 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
         freshness,
         contradiction,
         (options.includeDisplayCta ?? true) && options.hintStyle !== "terse",
-        options.hintStyle === "terse"
+        options.hintStyle === "terse",
+        options.heldIn?.get(fact.id)
       ),
     };
   });

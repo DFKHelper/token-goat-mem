@@ -205,6 +205,7 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/wiring.ts` | Integration | Automates what docs/integrations/*.md currently ask a human to hand-copy: `install()` writes exactly the config snippets | WiringOpts, WiringFileAction, WiringChange, WiringResult, WiringPlanEntry |
 | `src/budgetClock.ts` | Support | The clock every retrieval deadline reads: the anchor time budget, the embedding timer budget and the hint seam's soft bu | budgetNow |
 | `src/budgetTimer.ts` | Support | The timers that enforce a retrieval deadline on the budget clock: the race around an embedding backend and the abort sig | BudgetTimerOptions, BudgetTimeout, armBudgetTimer, startBudgetTimeout |
+| `src/captureContext.ts` | Support | Where a fact was captured: the host that ran the capture, the model behind it, and the project it was captured in | CaptureContext, CLAUDE_CODE_HOST, detectCaptureHost, captureProjectFor, resolveCaptureContext |
 | `src/factText.ts` | Support | The normalized-text key `storage.ts` and `migrations.ts` both need for fact deduplication | normalizeFactText, hashFactText |
 | `src/fileUtils.ts` | Support | Shared filesystem error handling for imports | MEM_HOME_MODE, MEM_DB_MODE, restrictPermissions, formatBytes, readFileWithErrorMapping |
 | `src/pathUtils.ts` | Support | Case-folds a path for comparison on filesystems that ignore case | normalizePath, isInsideOrEqual |

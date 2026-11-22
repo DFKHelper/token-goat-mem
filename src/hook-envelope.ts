@@ -25,6 +25,8 @@ export interface HookEnvelope {
   readonly stopHookActive?: boolean;
   /** The working directory the host reported, when the envelope carried an absolute path under `cwd` (a relative one is ignored, as if absent); `mem hook` falls back to it when `CLAUDE_PROJECT_DIR` is unset. */
   readonly cwd?: string;
+  /** The active model id, when a `SessionStart` envelope carried a non-empty string under `model`. Absent for every other event. */
+  readonly model?: string;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -55,7 +57,10 @@ export function parseHookEnvelope(raw: string): HookEnvelope {
   const stopHookActive = record[HOOK_STOP_ACTIVE_KEY];
   const reportedCwd = nonEmptyString(record["cwd"]);
   const cwd = reportedCwd !== undefined && isAbsolute(reportedCwd) ? reportedCwd : undefined;
+  // Claude Code documents `model` on a SessionStart payload only, and even there it can be omitted (https://code.claude.com/docs/en/hooks.md, "SessionStart input", read 2026-11-22). Any other event's `model` key is not that field, so it is ignored.
+  const model = record["hook_event_name"] === "SessionStart" ? nonEmptyString(record["model"]) : undefined;
   return {
+    ...(model !== undefined ? { model: model.trim() } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(prompt !== undefined ? { prompt } : {}),

@@ -774,14 +774,14 @@ export function listFactLinks(db: Db): FactLink[] {
 }
 
 /** Records that `factIds` were surfaced to the consumer identified by `sessionId` at `atIso` -- the ledger `--delta` recalls read to avoid re-sending facts a session already has. One transaction, so a partial write cannot leave a session believing it saw half a response. */
-export function insertRecallLog(db: Db, sessionId: string, factIds: readonly string[], atIso: string): void {
+export function insertRecallLog(db: Db, sessionId: string, factIds: readonly string[], atIso: string, model: string | null = null): void {
   if (factIds.length === 0) {
     return;
   }
-  const insert = db.prepare("INSERT INTO recall_log (fact_id, session_id, surfaced_at) VALUES (?, ?, ?)");
+  const insert = db.prepare("INSERT INTO recall_log (fact_id, session_id, surfaced_at, model) VALUES (?, ?, ?, ?)");
   const tx = db.transaction(() => {
     for (const factId of factIds) {
-      insert.run(factId, sessionId, atIso);
+      insert.run(factId, sessionId, atIso, model);
     }
     // Same transaction as the log rows it summarizes, so the two can never disagree about whether a fact was ever surfaced.
     markFactsSurfaced(db, factIds, atIso);
@@ -852,6 +852,18 @@ export function getUsefulnessCounts(db: Db): Map<string, { surfaced: number; use
     )
     .all();
   return new Map(rows.map((row) => [row.fact_id, { surfaced: row.surfaced, used: row.used }]));
+}
+
+/** How widely a statement holds: the distinct non-null `captured_project` and `captured_host` values across every preference row sharing its `text_hash`, so a fact and the duplicates or merged copies of it count together. `COUNT(DISTINCT col)` skips NULL, so a row with no capture context contributes nothing. Superseded rows count (a merged duplicate is superseded); pending, contested and rejected ones do not. One grouped query, keyed by `text_hash`, for the same budget reason as {@link getUsefulnessCounts}. A key with both counts 0 is left out: nothing is known, and the display says nothing. */
+export function getHeldInCounts(db: Db): Map<string, { projects: number; hosts: number }> {
+  const rows = db
+    .prepare<[], { text_hash: string; projects: number; hosts: number }>(
+      "SELECT text_hash, COUNT(DISTINCT captured_project) AS projects, COUNT(DISTINCT captured_host) AS hosts FROM facts " +
+        "WHERE kind = 'preference' AND text_hash IS NOT NULL AND status IN ('active', 'pinned', 'superseded') " +
+        "GROUP BY text_hash HAVING projects > 0 OR hosts > 0"
+    )
+    .all();
+  return new Map(rows.map((row) => [row.text_hash, { projects: row.projects, hosts: row.hosts }]));
 }
 
 /** One extracted facet row: the verbatim term, its lookup key, and which facet it belongs to. */
