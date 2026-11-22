@@ -22,6 +22,7 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "eval": "tsx eval/run.ts",
+    "eval:pollution": "tsx eval/pollution.ts",
     "lint": "eslint src tests eval",
     "dev": "tsx src/main.ts",
     "arch:check": "node scripts/sync-arch-docs.mjs --check",
