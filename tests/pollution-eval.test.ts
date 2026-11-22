@@ -3,10 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { PLANNING_PREFIXES, runPollutionEval, type PollutionReport, type SegmentMetrics } from "../eval/pollution.js";
-import { openDb, openDbReadOnly } from "../src/db.js";
+import { formatPollutionText, PLANNING_PREFIXES, runPollutionEval, type PollutionReport, type SegmentMetrics } from "../eval/pollution.js";
+import { BACKUP_DIR_ENV, openDb, openDbReadOnly } from "../src/db.js";
 
 const PREFIX_NULL_SUBJECT = "7808388b";
 const PREFIX_NAMED_SUBJECT = "65584c34";
@@ -100,6 +101,22 @@ function evalFixture(): Promise<PollutionReport> {
   return runPollutionEval({ dbPath: fixturePath, outcomesDir, now: () => NOW });
 }
 
+/** Runs SQL on a raw connection: no migration or snapshot, so a test can make a schema older or newer. */
+function execRaw(path: string, sql: string): void {
+  const db = new Database(path);
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
+}
+
+/** HAND-DERIVED: drops the v7 columns of migrations.ts heldCodifiedCaptureUp, sets user_version to 6. */
+const DOWNGRADE_TO_V6 =
+  "ALTER TABLE facts DROP COLUMN held_by; ALTER TABLE facts DROP COLUMN codified_by; ALTER TABLE facts DROP COLUMN captured_host; " +
+  "ALTER TABLE facts DROP COLUMN captured_model; ALTER TABLE facts DROP COLUMN captured_project; " +
+  "ALTER TABLE recall_log DROP COLUMN model; PRAGMA user_version = 6;";
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "pollution-eval-"));
   fixturePath = join(dir, "mem.db");
@@ -177,6 +194,30 @@ describe("runPollutionEval segment metrics", () => {
     expect(report.planning.g1.modelColumns).toEqual(["recall_log.model", "facts.captured_model"]);
     expect(report.planning.g1.marksPerModelTier).toBe("model column present; tier split not computed");
   });
+
+  it("counts a fact surfaced before and after the ac3e58f cut once, in each window it surfaced in", async () => {
+    execRaw(
+      fixturePath,
+      "INSERT INTO recall_log (fact_id, session_id, surfaced_at, used_at) " +
+        "VALUES ('fx-plain', 'sess-a', '2026-10-20T08:00:00.000Z', '2026-10-20T08:30:00.000Z');"
+    );
+    const report = await evalFixture();
+    const before = segment(report, "before ac3e58f");
+    expect([before.pairs, before.neverUsedPairs]).toEqual([2, 1]);
+    const middle = segment(report, "ac3e58f to bcfc665");
+    expect(middle.pairs).toBe(4);
+    const sinceAc = segment(report, "after ac3e58f");
+    expect([sinceAc.pairs, sinceAc.neverUsedPairs]).toEqual([8, 5]);
+    expect([sinceAc.sessions, sinceAc.sessionsWithMark]).toEqual([4, 3]);
+    expect(report.planning.g1.injectedSessionsAfterAc3e58f).toBe(4);
+  });
+
+  it("counts unparsable recall rows in the report and in the text output, not silently", async () => {
+    execRaw(fixturePath, "INSERT INTO recall_log (fact_id, session_id, surfaced_at, used_at) VALUES ('fx-plain', 'sess-d', 'not a date', NULL);");
+    const report = await evalFixture();
+    expect(report.window).toMatchObject({ recallRows: 10, unparsableRows: 1 });
+    expect(formatPollutionText(report)).toContain("10 recall rows, 1 unparsable");
+  });
 });
 
 describe("runPollutionEval read-only contract", () => {
@@ -187,6 +228,55 @@ describe("runPollutionEval read-only contract", () => {
     await evalFixture();
     expect(fileSha256(fixturePath)).toBe(shaBefore);
     expect(userVersion(fixturePath)).toBe(versionBefore);
+  });
+
+  it("reports the backup as taken, not a source row changed after the backup", async () => {
+    const report = await runPollutionEval({
+      dbPath: fixturePath,
+      outcomesDir,
+      now: () => {
+        // runPollutionEval reads the clock after its backup and before analysis, so the live row changes in between.
+        execRaw(fixturePath, "UPDATE recall_log SET used_at = NULL WHERE session_id = 'sess-b';");
+        return NOW;
+      },
+    });
+    const db = openDbReadOnly(fixturePath);
+    try {
+      expect(db.prepare("SELECT COUNT(*) AS n FROM recall_log WHERE session_id = 'sess-b' AND used_at IS NOT NULL").get()).toEqual({ n: 0 });
+    } finally {
+      db.close();
+    }
+    expect(report.sessions.find((session) => session.sessionId === "sess-b")).toMatchObject({ marked: true });
+    expect(segment(report, "all").sessionsWithMark).toBe(3);
+  });
+
+  it("migrates a version-6 backup on its scratch copy only, with snapshots off and the backup byte-identical", async () => {
+    execRaw(fixturePath, DOWNGRADE_TO_V6);
+    const shaBefore = fileSha256(fixturePath);
+    const snapshots = join(dir, "snapshots");
+    const previous = process.env[BACKUP_DIR_ENV];
+    process.env[BACKUP_DIR_ENV] = snapshots;
+    let report: PollutionReport;
+    try {
+      report = await evalFixture();
+    } finally {
+      if (previous === undefined) {
+        delete process.env[BACKUP_DIR_ENV];
+      } else {
+        process.env[BACKUP_DIR_ENV] = previous;
+      }
+    }
+    expect(segment(report, "all")).toMatchObject({ pairs: 9, neverUsedPairs: 6 });
+    expect(report.planning.g1.modelColumns).toEqual(["recall_log.model", "facts.captured_model"]);
+    expect(existsSync(snapshots)).toBe(false);
+    expect(fileSha256(fixturePath)).toBe(shaBefore);
+    expect(userVersion(fixturePath)).toBe(6);
+  });
+
+  it("refuses a backup written by a newer schema, naming both versions", async () => {
+    execRaw(fixturePath, "PRAGMA user_version = 8;");
+    await expect(evalFixture()).rejects.toThrow(/schema v8.*schema v7/);
+    expect(userVersion(fixturePath)).toBe(8);
   });
 
   it("refuses an absent store instead of creating or migrating one", async () => {

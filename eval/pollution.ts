@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { openDbReadOnly, parseForgetReason, resolveDbPath } from "../src/db.js";
+import { openDb, openDbReadOnly, parseForgetReason, resolveDbPath } from "../src/db.js";
 import { summarizeHookOutcomes } from "../src/hookOutcomes.js";
+import { LATEST_SCHEMA_VERSION } from "../src/migrations.js";
 
 /** Commit ac3e58f (2026-10-11) changed `mem used`; the cut is that commit's day, in UTC. */
 export const AC3E58F_CUT_ISO = "2026-10-11T00:00:00.000Z";
@@ -123,29 +124,46 @@ interface ForgetEntry {
 
 const share = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
 
-function readPairs(db: StoreDb): { rowMs: number[]; unparsable: number; pairs: PairRow[] } {
-  const rows = db.prepare<[], RecallRow>("SELECT session_id, fact_id, surfaced_at, used_at FROM recall_log").all();
-  const rowMs: number[] = [];
-  const byKey = new Map<string, PairRow>();
+/** One recall_log row whose surfacing time parsed. */
+interface SurfacingRow {
+  sessionId: string;
+  factId: string;
+  ms: number;
+  used: boolean;
+}
+
+function readRows(db: StoreDb): { rows: SurfacingRow[]; unparsable: number } {
+  const raw = db.prepare<[], RecallRow>("SELECT session_id, fact_id, surfaced_at, used_at FROM recall_log").all();
+  const rows: SurfacingRow[] = [];
   let unparsable = 0;
-  for (const row of rows) {
+  for (const row of raw) {
     const ms = Date.parse(row.surfaced_at);
     if (Number.isNaN(ms)) {
       unparsable += 1;
       continue;
     }
-    rowMs.push(ms);
-    const key = JSON.stringify([row.session_id, row.fact_id]);
-    const used = row.used_at !== null;
+    rows.push({ sessionId: row.session_id, factId: row.fact_id, ms, used: row.used_at !== null });
+  }
+  return { rows, unparsable };
+}
+
+/** Pairs of the rows `keep` admits, deduped after the cut: earliest surfacing, and used if any row was. */
+function pairsWithin(rows: readonly SurfacingRow[], keep: (ms: number) => boolean): PairRow[] {
+  const byKey = new Map<string, PairRow>();
+  for (const row of rows) {
+    if (!keep(row.ms)) {
+      continue;
+    }
+    const key = JSON.stringify([row.sessionId, row.factId]);
     const prior = byKey.get(key);
     byKey.set(
       key,
       prior === undefined
-        ? { sessionId: row.session_id, factId: row.fact_id, firstMs: ms, used }
-        : { ...prior, firstMs: Math.min(prior.firstMs, ms), used: prior.used || used }
+        ? { sessionId: row.sessionId, factId: row.factId, firstMs: row.ms, used: row.used }
+        : { ...prior, firstMs: Math.min(prior.firstMs, row.ms), used: prior.used || row.used }
     );
   }
-  return { rowMs, unparsable, pairs: [...byKey.values()] };
+  return [...byKey.values()];
 }
 
 /** Forget audit rows per fact, oldest first; a forget with no reason marker reads as "none". */
@@ -281,10 +299,13 @@ function planningFacts(db: StoreDb): PlanningFact[] {
 }
 
 function analyse(db: StoreDb, options: PollutionOptions, nowMs: number, generatedAt: string): PollutionReport {
-  const { rowMs, unparsable, pairs } = readPairs(db);
+  const { rows, unparsable } = readRows(db);
+  const rowMs = rows.map((row) => row.ms);
   const forgets = indexForgets(db);
   const contested = indexContested(db);
-  const outcomes = pairs.map((pair) => outcomeOf(pair, forgets, contested));
+  // Each window dedups its own surfacings: a repeat crossing a cut counts once in each window it surfaced in.
+  const outcomesWithin = (keep: (ms: number) => boolean): PairOutcome[] =>
+    pairsWithin(rows, keep).map((pair) => outcomeOf(pair, forgets, contested));
 
   const ac = Date.parse(AC3E58F_CUT_ISO);
   const bc = Date.parse(BCFC665_CUT_ISO);
@@ -295,7 +316,7 @@ function analyse(db: StoreDb, options: PollutionOptions, nowMs: number, generate
     { name: "after bcfc665", keep: (ms) => ms >= bc },
     { name: "after ac3e58f", keep: (ms) => ms >= ac },
   ];
-  const segments = segmentDefs.map((def) => summarize(def.name, outcomes.filter((pair) => def.keep(pair.firstMs))));
+  const segments = segmentDefs.map((def) => summarize(def.name, outcomesWithin(def.keep)));
   const afterAc = segments.find((segment) => segment.segment === "after ac3e58f");
 
   const firstMs = rowMs.reduce((min, ms) => Math.min(min, ms), Number.POSITIVE_INFINITY);
@@ -328,7 +349,7 @@ function analyse(db: StoreDb, options: PollutionOptions, nowMs: number, generate
     },
     cuts: { ac3e58f: AC3E58F_CUT_ISO, bcfc665: BCFC665_CUT_ISO },
     segments,
-    sessions: perSession(outcomes),
+    sessions: perSession(outcomesWithin(() => true)),
     budgetExhaustion: {
       label: BUDGET_LABEL,
       runs: budget.runs,
@@ -357,6 +378,25 @@ async function copyStore(dbPath: string, copyPath: string): Promise<void> {
   }
 }
 
+/** Migrates an older scratch copy with snapshots off; refuses a newer one rather than guess its columns. */
+function migrateScratchCopy(copyPath: string): void {
+  const probe = openDbReadOnly(copyPath);
+  let version: number;
+  try {
+    version = probe.pragma("user_version", { simple: true }) as number;
+  } finally {
+    probe.close();
+  }
+  if (version > LATEST_SCHEMA_VERSION) {
+    throw new Error(
+      `backup is schema v${String(version)}, newer than this build's schema v${String(LATEST_SCHEMA_VERSION)}; upgrade mem to analyse it`
+    );
+  }
+  if (version < LATEST_SCHEMA_VERSION) {
+    openDb(copyPath, { autoSnapshot: false }).close();
+  }
+}
+
 /** Backs the store up through a readonly connection into a scratch directory, then analyses only that copy. */
 export async function runPollutionEval(options: PollutionOptions): Promise<PollutionReport> {
   const now = options.now ?? ((): Date => new Date());
@@ -364,6 +404,7 @@ export async function runPollutionEval(options: PollutionOptions): Promise<Pollu
   try {
     const copyPath = join(scratch, "store-copy.db");
     await copyStore(options.dbPath, copyPath);
+    migrateScratchCopy(copyPath);
     const db = openDbReadOnly(copyPath);
     try {
       const at = now();
