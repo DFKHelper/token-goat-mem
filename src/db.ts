@@ -63,7 +63,12 @@ CREATE TABLE IF NOT EXISTS facts (
   -- column). See the FactStatus/FreshnessVerdict docs in src/types.ts.
   status TEXT NOT NULL CHECK (status IN ('active','pending','superseded','contested','pinned')) DEFAULT 'active',
   confidence REAL NOT NULL DEFAULT 1.0,
-  embedding BLOB
+  embedding BLOB,
+  held_by TEXT,
+  codified_by TEXT,
+  captured_host TEXT,
+  captured_model TEXT,
+  captured_project TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);
 CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope);

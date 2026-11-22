@@ -305,6 +305,11 @@ interface FactRow {
   sightings: number;
   text_hash: string | null;
   why: string | null;
+  held_by: string | null;
+  codified_by: string | null;
+  captured_host: string | null;
+  captured_model: string | null;
+  captured_project: string | null;
 }
 
 function rowToFact(row: FactRow): Fact {
@@ -332,6 +337,11 @@ function rowToFact(row: FactRow): Fact {
     last_surfaced_at: row.last_surfaced_at,
     terms_checked_at: row.terms_checked_at,
     sightings: row.sightings,
+    held_by: row.held_by,
+    codified_by: row.codified_by,
+    captured_host: row.captured_host,
+    captured_model: row.captured_model,
+    captured_project: row.captured_project,
   };
 }
 
@@ -349,8 +359,8 @@ export function insertFact(db: Db, fact: NewFact): Fact {
   const embeddingBlob = fact.embedding === undefined || fact.embedding === null ? null : packEmbedding(fact.embedding);
 
   const insert = db.prepare(
-    `INSERT INTO facts (id, text, kind, subject, value, scope, scope_root, scope_repo, capture_root, source_type, source_ref, captured_at, anchor, status, confidence, embedding, epoch, status_changed_at, prior_status, last_surfaced_at, terms_checked_at, sightings, text_hash, why)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO facts (id, text, kind, subject, value, scope, scope_root, scope_repo, capture_root, source_type, source_ref, captured_at, anchor, status, confidence, embedding, epoch, status_changed_at, prior_status, last_surfaced_at, terms_checked_at, sightings, text_hash, why, held_by, codified_by, captured_host, captured_model, captured_project)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   const tx = db.transaction((): void => {
@@ -384,7 +394,12 @@ export function insertFact(db: Db, fact: NewFact): Fact {
       // Always 0: a freshly captured fact has not been restated yet, whatever status it starts in -- `NewFact` carries no `sightings` field to thread through here, unlike `prior_status`/ `last_surfaced_at` above, because there is no restore path (export/import round trip) that needs to preserve a nonzero count. Only `recordSighting` (src/capture.ts) increments it, strictly after this row already exists.
       0,
       hashFactText(fact.text),
-      fact.why ?? null
+      fact.why ?? null,
+      fact.held_by ?? null,
+      fact.codified_by ?? null,
+      fact.captured_host ?? null,
+      fact.captured_model ?? null,
+      fact.captured_project ?? null
     );
     replaceFactTermsInternal(db, id, extractFacets(fact.text), false);
   });
@@ -573,6 +588,10 @@ export function updateFact(db: Db, id: string, patch: FactUpdate): Fact | undefi
     sets.push("why = ?");
     params.push(patch.why);
   }
+  if (patch.codified_by !== undefined) {
+    sets.push("codified_by = ?");
+    params.push(patch.codified_by);
+  }
   if (patch.status !== undefined) {
     sets.push("status = ?");
     params.push(patch.status);
@@ -604,6 +623,9 @@ export function updateFact(db: Db, id: string, patch: FactUpdate): Fact | undefi
       }
       finalSets.push("status_changed_at = ?");
       finalParams.push(new Date().toISOString());
+      if (HOLD_LIFTING_STATUSES.includes(patch.status)) {
+        finalSets.push("held_by = NULL");
+      }
     }
     finalSets.push("epoch = ?");
     const next = getEpoch(db) + 1;
@@ -625,21 +647,36 @@ export function updateFact(db: Db, id: string, patch: FactUpdate): Fact | undefi
   return getFactById(db, id);
 }
 
+/** Sets or clears `held_by` on its own, for the one caller that restores a hold without changing status: a JSON import checking the hold's newer fact against the store it landed in. Every other hold write goes through `setFactStatus`, which keeps the hold in step with the status. */
+export function setFactHeldBy(db: Db, id: string, heldBy: string | null): void {
+  db.prepare("UPDATE facts SET held_by = ? WHERE id = ?").run(heldBy, id);
+}
+
+/** Statuses a fact returns to circulation in. Writing one of them lifts any narrowing hold (`Fact.held_by`): a hold only describes a fact that is still `contested`, or `superseded` by a rejection `mem review --undo` can reverse, so leaving it on an active, pinned or pending fact would re-apply a stale hold the next time that fact is contested. */
+const HOLD_LIFTING_STATUSES: readonly FactStatus[] = ["active", "pinned", "pending"];
+
 /** Sets a fact's `status` directly -- the common case for pin/unpin, forget (soft delete via `status = 'superseded'`, kept for audit per design plan Section 3), and persisting contradiction-resolution outcomes (design plan P4; `src/contradiction.ts`'s `detectContradictions` is pure and returns the status transitions to apply, this is where a caller applies them). Narrower and more obviously named than routing a status-only change through `updateFact`. Returns the updated fact, or `undefined` if `id` does not exist. */
-export function setFactStatus(db: Db, id: string, status: FactStatus, options: { readonly priorStatus?: FactStatus | null } = {}): Fact | undefined {
+export function setFactStatus(
+  db: Db,
+  id: string,
+  status: FactStatus,
+  options: { readonly priorStatus?: FactStatus | null; readonly heldBy?: string | null } = {}
+): Fact | undefined {
   const tx = db.transaction((): void => {
     const current = db
-      .prepare<[string], { status: string; prior_status: string | null }>("SELECT status, prior_status FROM facts WHERE id = ?")
+      .prepare<[string], { status: string; prior_status: string | null; held_by: string | null }>("SELECT status, prior_status, held_by FROM facts WHERE id = ?")
       .get(id);
     if (current === undefined) {
       return;
     }
+    // An explicit `heldBy` (a hold being placed) wins; otherwise a hold survives only while the fact stays `contested` or `superseded`, so a reject keeps it for `mem review --undo` and a promote, a pin or a reinstatement lifts it.
+    const heldBy = options.heldBy !== undefined ? options.heldBy : HOLD_LIFTING_STATUSES.includes(status) ? null : current.held_by;
     // `status_changed_at` advances on every call, including a no-op re-write of the status a fact already holds -- that is exactly what `mem pin` on an already-pinned fact means, and it is how the six-month re-confirmation nudge gets cleared. `prior_status`, by contrast, only moves on a genuine transition, so re-pinning cannot erase the pre-pin status a later contradiction reinstatement needs to restore.
     const priorStatus = options.priorStatus !== undefined ? options.priorStatus : current.status === status ? current.prior_status : current.status;
     const next = getEpoch(db) + 1;
     const result = db
-      .prepare("UPDATE facts SET status = ?, prior_status = ?, status_changed_at = ?, epoch = ? WHERE id = ?")
-      .run(status, priorStatus, new Date().toISOString(), next, id);
+      .prepare("UPDATE facts SET status = ?, prior_status = ?, held_by = ?, status_changed_at = ?, epoch = ? WHERE id = ?")
+      .run(status, priorStatus, heldBy, new Date().toISOString(), next, id);
     if (result.changes > 0) {
       writeEpoch(db, next);
     }

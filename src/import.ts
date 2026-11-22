@@ -213,7 +213,7 @@ export interface ImportCandidate {
 }
 
 export type ImportOutcome =
-  | { readonly status: "imported"; readonly candidate: ImportCandidate; readonly fact: Fact }
+  | { readonly status: "imported"; readonly candidate: ImportCandidate; readonly fact: Fact; readonly droppedHeldBy?: string }
   | { readonly status: "skipped_duplicate"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_known"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_error"; readonly candidate: ImportCandidate; readonly reason: string }

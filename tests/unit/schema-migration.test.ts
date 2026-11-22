@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { insertFact, openStorage } from "../../src/storage.js";
+import { insertAuditLog } from "../../src/db.js";
+import { getFactById, insertFact, openStorage, setFactStatus } from "../../src/storage.js";
 import { parseFactColumns } from "../support/factColumns.js";
 
 type Db = Database.Database;
@@ -280,6 +281,70 @@ describe("opening a database that predates a schema change", () => {
       expect(inserted.captureRoot).toBe(join(workDir, "some"));
       const row = reopened.prepare("SELECT capture_root FROM facts WHERE id = ?").get(inserted.id);
       expect(row).toEqual({ capture_root: join(workDir, "some") });
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+const STEP_7_COLUMNS = ["held_by", "codified_by", "captured_host", "captured_model", "captured_project"] as const;
+
+/** HAND-DERIVED: ids and texts below are invented for this test; the audit detail follows the wording the pre-held_by narrowing code wrote. */
+describe("migration step 7: held_by, codified_by and capture context", () => {
+  it("gives a fresh database all six columns, with null on a new row", () => {
+    const { db } = freshStore();
+    try {
+      for (const column of STEP_7_COLUMNS) {
+        expect(columnsOf(db, "facts")).toContain(column);
+      }
+      expect(columnsOf(db, "recall_log")).toContain("model");
+      const row = insertFact(db, { text: "an invented note", kind: "fact", scope: "global", source_type: "user" });
+      expect(db.prepare("SELECT held_by, codified_by, captured_host, captured_model, captured_project FROM facts WHERE id = ?").get(row.id)).toEqual({
+        held_by: null,
+        codified_by: null,
+        captured_host: null,
+        captured_model: null,
+        captured_project: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("takes a store at user_version 6 to 7, adds the columns and backfills a sentinel row", () => {
+    const { db, path } = freshStore();
+    const held = insertFact(db, { text: "an invented older preference", kind: "preference", scope: "global", source_type: "user" });
+    const plain = insertFact(db, { text: "an invented plain note", kind: "fact", scope: "global", source_type: "user" });
+    const orphan = insertFact(db, { text: "an invented sentinel with no audit row", kind: "preference", scope: "global", source_type: "user" });
+    setFactStatus(db, held.id, "contested", { priorStatus: "contested" });
+    setFactStatus(db, orphan.id, "contested", { priorStatus: "contested" });
+    insertAuditLog(db, {
+      event: "narrowing_contested",
+      factId: held.id,
+      detail: "held contested: narrowed by newer fact 11111111-2222-4333-8444-555555555555 (shared topics: 2, cues: instead); resolve with x",
+    });
+    for (const column of STEP_7_COLUMNS) {
+      db.exec(`ALTER TABLE facts DROP COLUMN ${column}`);
+    }
+    db.exec("ALTER TABLE recall_log DROP COLUMN model");
+    db.pragma("user_version = 6");
+    db.close();
+
+    const reopened = openStorage(path);
+    try {
+      expect(reopened.pragma("user_version", { simple: true })).toBe(7);
+      for (const column of STEP_7_COLUMNS) {
+        expect(columnsOf(reopened, "facts")).toContain(column);
+      }
+      expect(columnsOf(reopened, "recall_log")).toContain("model");
+      const migrated = getFactById(reopened, held.id);
+      expect(migrated?.held_by).toBe("11111111-2222-4333-8444-555555555555");
+      expect(migrated?.prior_status).toBe("active");
+      expect(migrated?.status).toBe("contested");
+      expect(getFactById(reopened, plain.id)?.held_by ?? null).toBeNull();
+      const left = getFactById(reopened, orphan.id);
+      expect(left?.held_by ?? null).toBeNull();
+      expect(left?.prior_status).toBe("contested");
     } finally {
       reopened.close();
     }

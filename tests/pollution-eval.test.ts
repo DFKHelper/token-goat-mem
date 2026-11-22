@@ -174,8 +174,8 @@ describe("runPollutionEval segment metrics", () => {
     expect(namedSubject).toMatchObject({ subject: "model-tier", status: "active" });
     expect(report.planning.g1.injectedSessionsAfterAc3e58f).toBe(3);
     expect(report.planning.g1.coverageAfterAc3e58f).toBeCloseTo(2 / 3, 10);
-    expect(report.planning.g1.modelColumns).toEqual([]);
-    expect(report.planning.g1.marksPerModelTier).toBe("no model column");
+    expect(report.planning.g1.modelColumns).toEqual(["recall_log.model", "facts.captured_model"]);
+    expect(report.planning.g1.marksPerModelTier).toBe("model column present; tier split not computed");
   });
 });
 

@@ -123,7 +123,7 @@ describe("mem doctor (read-only health check)", () => {
     expect(result.exitCode).toBe(0);
     const report = JSON.parse(result.stdout) as { findings: { check: string; status: string; message: string }[]; epoch: number | null };
     expect(report.epoch).toBe(epoch);
-    expect(report.findings.find((entry) => entry.check === "schema")).toMatchObject({ status: "warn", message: "schema: 1 migration pending (the next write applies them)" });
+    expect(report.findings.find((entry) => entry.check === "schema")).toMatchObject({ status: "warn", message: "schema: 2 migrations pending (the next write applies them)" });
     expect(report.findings.find((entry) => entry.check === "integrity")).toMatchObject({ status: "ok" });
     expect(report.findings.some((entry) => entry.check === "store" && entry.status === "fail")).toBe(false);
     const messages = report.findings.map((entry) => entry.message);

@@ -66,7 +66,7 @@ import {
   DREAM_URL_ENV,
   readDreamConfig,
 } from "./dream.js";
-import { findNarrowingPairs, formatNarrowingPairs, narrowingHoldNewerId } from "./narrowing.js";
+import { findNarrowingPairs, formatNarrowingPairs } from "./narrowing.js";
 import {
   DEFAULT_DUPLICATE_THRESHOLD,
   DEFAULT_STALE_AGE_DAYS,
@@ -138,6 +138,7 @@ import {
   compareFactIds,
   decayedConfidence,
   evaluateFactFreshness,
+  isCodified,
   isDecayedBelowGroundTruth,
   retrieve,
   selectVerifiedFacts,
@@ -202,7 +203,7 @@ function auditValuePreview(value: string | number | null | undefined): string {
 }
 
 /** Every field `mem edit` can change, in the order `describeEdit` walks them. The single list driving three things that previously would have had to agree by convention rather than by construction: the before/after pairs `describeEdit` diffs into the audit `detail` line, the prior-value payload `buildEditPriorPayload` records for `mem edit --undo`, and the patch `undoEdit` replays through `updateFact`. One list here means a field added to `FactUpdate` only has to be added once for all three to pick it up, instead of three lists silently drifting apart. */
-const EDITABLE_FACT_FIELDS = ["text", "subject", "value", "anchor", "why", "scope", "scopeRoot", "scopeRepo", "captureRoot", "status", "confidence"] as const;
+const EDITABLE_FACT_FIELDS = ["text", "subject", "value", "anchor", "why", "codified_by", "scope", "scopeRoot", "scopeRepo", "captureRoot", "status", "confidence"] as const;
 type EditableFactField = (typeof EDITABLE_FACT_FIELDS)[number];
 
 function isEditableFactField(field: string): field is EditableFactField {
@@ -316,6 +317,21 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
 
 // ─────────────────────────────────────────────────────────────────────────── CLI-boundary validation ───────────────────────────────────────────────────────────────────────────
 
+
+/** Longest `--codified-by` reference accepted: a path or a rule name, never prose. */
+const MAX_CODIFIED_BY_LENGTH = 200;
+
+/** `--codified-by <ref>`: the trimmed reference, or null for an empty one (which clears the field and so restores injection). Refuses control characters and anything longer than {@link MAX_CODIFIED_BY_LENGTH}, since the ref is printed back by `mem show` and `mem review`. */
+function parseCodifiedBy(raw: string): string | null {
+  const ref = raw.trim();
+  if (ref.length === 0) {
+    return null;
+  }
+  if (ref.length > MAX_CODIFIED_BY_LENGTH || /\p{Cc}/u.test(ref)) {
+    throw new UsageError(`--codified-by must be a single-line reference of at most ${MAX_CODIFIED_BY_LENGTH} characters (a file path or rule name)`);
+  }
+  return ref;
+}
 
 function parseFactKind(raw: string): FactKind {
   if (!FACT_KINDS.includes(raw as FactKind)) {
@@ -520,6 +536,7 @@ function formatFactDetail(
     `source_type: ${fact.source_type}`,
     `source_ref: ${fact.source_ref ?? "(none)"}`,
     `why: ${fact.why ?? "(none)"}`,
+    ...(isCodified(fact) ? [`codified_by: ${fact.codified_by ?? ""}  (withheld from recall; clear with mem edit ${fact.id} --codified-by "")`] : []),
     `captured_at: ${fact.captured_at}`,
     `anchor: ${fact.anchor ?? "(none)"}  freshness=${formatVerdict(freshness, freshnessReason)}`,
     confidenceLine,
@@ -592,6 +609,12 @@ interface ExportedFactJson {
   readonly confidence: number;
   readonly last_surfaced_at: string | null;
   readonly prior_status: FactStatus | null;
+  /** Optional on the wire: an export written before these columns existed omits them, and a null is the same as absent. */
+  readonly held_by?: string | null;
+  readonly codified_by?: string | null;
+  readonly captured_host?: string | null;
+  readonly captured_model?: string | null;
+  readonly captured_project?: string | null;
   /** Present only when `status` is `"superseded"`. The winner's id, or `null` when no supersession edge is known -- see `factToExportJson`. */
   readonly superseded_by?: string | null;
   readonly embedding?: number[] | null;
@@ -622,6 +645,11 @@ function factToExportJson(
     confidence: fact.confidence,
     last_surfaced_at: fact.last_surfaced_at ?? null,
     prior_status: fact.prior_status ?? null,
+    held_by: fact.held_by ?? null,
+    codified_by: fact.codified_by ?? null,
+    captured_host: fact.captured_host ?? null,
+    captured_model: fact.captured_model ?? null,
+    captured_project: fact.captured_project ?? null,
     // Only meaningful for a superseded fact -- omitted (not `null`) for every other status so an untouched call site (mem list --json, mem show --json's embedded `fact`) does not start asserting `superseded_by: null` for a fact nobody checked the audit log for.
     ...(fact.status === "superseded" ? { superseded_by: options.supersededBy ?? null } : {}),
     ...(includeEmbedding ? { embedding: fact.embedding === null ? null : Array.from(fact.embedding) } : {}),
@@ -824,7 +852,7 @@ function formatImportOutcomeLine(outcome: ImportOutcome, dryRun = false): string
     case "dry_run":
       return `  would-import  ${where}  "${candidate.text}"`;
     case "imported":
-      return `  imported      ${where}  ${outcome.fact.id}  "${candidate.text}"`;
+      return `  imported      ${where}  ${outcome.fact.id}  "${candidate.text}"${outcome.droppedHeldBy !== undefined ? `  (held_by ${outcome.droppedHeldBy} dropped: not in this store)` : ""}`;
     case "skipped_duplicate":
       return `  skipped (duplicate)  ${where}  "${candidate.text}"`;
     case "skipped_known":
@@ -894,6 +922,9 @@ interface ReviewOptions {
   /** Only include facts with `epoch > sinceEpoch` -- see storage.ts's `epoch` column / `mem epoch`. */
   readonly sinceEpoch?: number;
 }
+
+/** Title of the short section `formatReview` appends for codified facts. */
+const CODIFIED_SECTION_TITLE = "codified (already in a rule file; withheld from recall, nothing to decide)";
 
 /** `formatReview`'s long, human-facing section titles, keyed by the short bucket names `--section`/`--summary` validate against. */
 const REVIEW_SECTION_TITLES: Record<ReviewSection, string> = {
@@ -986,7 +1017,7 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
     },
     unanchored: (fact) => formatUnanchoredSuggestionLine(fact, root),
     contested: (fact) => {
-      const newerId = isNarrowingHold(fact) ? narrowingHoldNewerId(db, fact.id) : null;
+      const newerId = isNarrowingHold(fact) ? (fact.held_by ?? null) : null;
       return newerId === null ? null : `    held because newer preference ${newerId} reverses it; mem review --promote ${fact.id} keeps it, --reject ${fact.id} drops it`;
     },
   };
@@ -994,7 +1025,17 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
     .map((name) => formatSection(REVIEW_SECTION_TITLES[name], buckets[name], detailFor[name]))
     .filter((section) => section.length > 0);
 
-  return sections.length === 0 ? "nothing needs review" : sections.join("\n\n");
+  // Codified facts need no decision, so they are neither a bucket (`--summary`/`--section`) nor a reason the listing is non-empty: a short section after the rest, on the full listing only.
+  const codified =
+    options.section === undefined
+      ? formatSection(
+          CODIFIED_SECTION_TITLE,
+          listFacts(db, { status: ["active", "pinned"], ...epochFilter }).filter(isCodified),
+          (fact) => `    codified in ${fact.codified_by ?? ""}; mem edit ${fact.id} --codified-by "" brings it back into recall`
+        )
+      : "";
+  const body = sections.length === 0 ? "nothing needs review" : sections.join("\n\n");
+  return codified.length === 0 ? body : `${body}\n\n${codified}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────── epoch / retention pass ───────────────────────────────────────────────────────────────────────────
@@ -1491,6 +1532,7 @@ interface EditCliOptions {
   readonly value?: string;
   readonly anchor?: string;
   readonly why?: string;
+  readonly codifiedBy?: string;
   readonly scope?: string;
   readonly root?: string;
   readonly path?: string;
@@ -2403,6 +2445,7 @@ export function buildProgram(): Command {
     .option("--value <value>", "New value for the subject (requires --subject)")
     .option("--anchor <predicate>", "New anchor predicate: file-exists, file-absent, file-newer-than, file-contains, file-not-contains, glob-exists, git-branch-is, git-tracked, package-version, valid-until, newest-of")
     .option("--why <reason>", "New reason the fact holds; an empty string clears it")
+    .option("--codified-by <ref>", "The rule file (CLAUDE.md, an agent persona, a skill) this fact is now written into; a codified fact is no longer injected. An empty string clears it and restores injection")
     .option("--scope <scope>", "New scope: global, project, or path")
     .option("--root <path>", "Project root for .mem/allowlist and (if --scope is given) scope binding (default: current directory)")
     .option("--path <file>", "File or directory to bind to, resolved against --root (required when --scope path, rejected otherwise)")
@@ -2410,7 +2453,7 @@ export function buildProgram(): Command {
     .option("--undo", "Reverse the most recent edit to this fact, restoring the fields it touched")
     .action(
       guard(async (id: string, options: EditCliOptions) => {
-        const fieldOptionsUsed = (["text", "subject", "value", "anchor", "why", "scope"] as const).filter(
+        const fieldOptionsUsed = (["text", "subject", "value", "anchor", "why", "codifiedBy", "scope"] as const).filter(
           (name) => options[name] !== undefined
         );
         if (options.undo === true) {
@@ -2445,6 +2488,7 @@ export function buildProgram(): Command {
           ...(options.anchor !== undefined ? { anchor: options.anchor } : {}),
           // An empty --why is how a reason is removed, the way an edit clears any optional field.
           ...(options.why !== undefined ? { why: options.why.trim() === "" ? null : options.why.trim() } : {}),
+          ...(options.codifiedBy !== undefined ? { codified_by: parseCodifiedBy(options.codifiedBy) } : {}),
           ...(scope !== undefined ? { scope } : {}),
           ...(scope !== undefined
             ? { scopeRoot: scope === "global" ? null : scope === "path" ? pathScopeRoot : root }
@@ -2455,13 +2499,17 @@ export function buildProgram(): Command {
           ...(scope !== undefined || options.anchor !== undefined ? { captureRoot: root } : {}),
         };
         if (Object.keys(patch).length === 0) {
-          throw new UsageError("nothing to edit -- provide at least one of --text, --subject/--value, --anchor, --why, --scope");
+          throw new UsageError("nothing to edit -- provide at least one of --text, --subject/--value, --anchor, --why, --codified-by, --scope");
         }
         validateFactEditOrThrow(patch);
 
         const updated = await withDb((db) => {
           const existing = resolveIdArgOrThrow(db, id);
-          guardUserFactEditOrThrow(existing, options.force);
+          // Recording where a fact is codified changes none of what the user stated, so it needs no --force even on a user fact; any other field in the same edit still does.
+          const touchesStatedFields = Object.keys(patch).some((field) => field !== "codified_by");
+          if (touchesStatedFields) {
+            guardUserFactEditOrThrow(existing, options.force);
+          }
           screenMergedFactOrThrow(db, existing, patch, root, "edit");
           const allowlist = loadAllowlist(root);
           // The merged fact is the keyword context for the prior value too: a prior UUID that read as a plain identifier stops reading that way once the edit adds a credential word beside it.
@@ -2472,7 +2520,7 @@ export function buildProgram(): Command {
               throw new UsageError(`no such fact: ${existing.id}`);
             }
             const detail =
-              existing.source_type === "user"
+              existing.source_type === "user" && touchesStatedFields
                 ? `${describeEdit(existing, fact, patch, allowlist, priorScreenContext)} (--force override of a source_type=user fact)`
                 : describeEdit(existing, fact, patch, allowlist, priorScreenContext);
             insertAuditLog(db, {

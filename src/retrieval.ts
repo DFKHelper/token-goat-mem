@@ -821,6 +821,11 @@ export interface RetrieveOutcome {
   readonly embeddingDegraded: boolean;
 }
 
+/** Whether `fact` has been written into a rule file by the user (`Fact.codified_by` names it), which keeps it out of every injected recall. An empty or whitespace-only value counts as unset, so a blank ref can never withhold a fact. */
+export function isCodified(fact: Fact): boolean {
+  return typeof fact.codified_by === "string" && fact.codified_by.trim().length > 0;
+}
+
 /** The correctness gate `retrieve()` applies before ranking, extracted so another consumer of the live store -- today only `mem dream`'s premise pool -- can filter to facts mem would actually assert without reimplementing contradiction resolution and freshness evaluation by hand. `facts` may be the full store contents (this does its own status filtering, same as `retrieve()`). Excludes: `superseded`, `pending`, `contested`, and contradiction losers (mirrors `contradictionFromStatus`'s "withheld" outcomes), plus anything anchor-`contradicted` against `root`. `unverified` is not grounds for exclusion here either -- only `contradicted` is. */
 export function selectVerifiedFacts(
   facts: readonly Fact[],
@@ -846,7 +851,8 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   // Superseded facts are excluded up front — "kept for audit, not surfaced" (P4) is unconditional, unlike pending/contested which can still appear (caveated) outside --hint-format.
   const liveCandidates = facts.filter((fact) => fact.status !== "superseded");
   const { facts: resolved } = resolveContradictions(liveCandidates);
-  const pool = resolved.filter((fact) => fact.status !== "superseded");
+  // A codified fact (`Fact.codified_by`) is already in a rule file the host loads, so injecting it again is redundant. Dropped after contradiction resolution, not before, so a codified fact still supersedes its rivals; clearing `codified_by` is all it takes to bring it back.
+  const pool = resolved.filter((fact) => fact.status !== "superseded" && !isCodified(fact));
 
   // A more specific in-scope fact overrides a same-subject, different-value broader one (a project's `package-manager = pnpm` over a global `npm`). Computed over the in-scope pool *before* the kind/subject/age/entity filters, so narrowing the query never removes the overriding fact and lets the broader one resurface. A per-recall exclusion only: nothing is written to the store. An override whose anchor is contradicted is withheld itself, so it must not take the broader fact down with it.
   const shadowed =

@@ -132,6 +132,36 @@ function factWhyUp(db: Database.Database): void {
   addColumn(db, "facts", "why", "TEXT");
 }
 
+/** The audit event and detail wording a narrowing hold wrote before `held_by` existed, frozen here: this step reads rows written by the old code, so it must not follow a later rewording of what src/narrowing.ts writes today. */
+const LEGACY_NARROWING_EVENT = "narrowing_contested";
+const LEGACY_NARROWING_NEWER_ID = /narrowed by newer fact (\S+) \(/u;
+
+/** The `prior_status` sentinel the narrowing hold used before `held_by`: a `contested` fact whose prior status is also `contested`. */
+const LEGACY_HOLD_SENTINEL = "contested";
+
+/** Held-by, codified-by and capture-context columns, one step so the live store migrates once. All nullable TEXT with no default: NULL means "not held", "not codified" and "captured before this was recorded". The one backfill is `held_by`: a `contested` row (or a `superseded` one, a rejection `mem review --undo` can still reverse) carrying the old sentinel gets the newer id from its latest `narrowing_contested` audit row, and the sentinel is cleared to `active` (the only status a hold was ever placed on). A sentinel row with no readable audit row is left as it is, because inventing a newer id would be a guess. */
+function heldCodifiedCaptureUp(db: Database.Database): void {
+  addColumn(db, "facts", "held_by", "TEXT");
+  addColumn(db, "facts", "codified_by", "TEXT");
+  addColumn(db, "facts", "captured_host", "TEXT");
+  addColumn(db, "facts", "captured_model", "TEXT");
+  addColumn(db, "facts", "captured_project", "TEXT");
+  addColumn(db, "recall_log", "model", "TEXT");
+  const sentinelRows = db
+    .prepare<[string], { id: string }>("SELECT id FROM facts WHERE status IN ('contested', 'superseded') AND prior_status = ? AND held_by IS NULL")
+    .all(LEGACY_HOLD_SENTINEL);
+  const latestAudit = db.prepare<[string, string], { detail: string }>(
+    "SELECT detail FROM audit_log WHERE fact_id = ? AND event = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+  );
+  const markHeld = db.prepare("UPDATE facts SET held_by = ?, prior_status = 'active' WHERE id = ?");
+  for (const row of sentinelRows) {
+    const newerId = LEGACY_NARROWING_NEWER_ID.exec(latestAudit.get(row.id, LEGACY_NARROWING_EVENT)?.detail ?? "")?.[1];
+    if (newerId !== undefined) {
+      markHeld.run(newerId, row.id);
+    }
+  }
+}
+
 /** Every migration, in the order `runMigrations` applies them. Version numbers are dense and start at 1. */
 export const MIGRATIONS: readonly MigrationStep[] = [
   { version: 1, name: "baseline", up: baselineUp },
@@ -140,6 +170,7 @@ export const MIGRATIONS: readonly MigrationStep[] = [
   { version: 4, name: "facts.text_hash backfill", up: textHashBackfillUp },
   { version: 5, name: "fact_links", up: factLinksUp },
   { version: 6, name: "facts.why", up: factWhyUp },
+  { version: 7, name: "facts held_by, codified_by and capture context", up: heldCodifiedCaptureUp },
 ];
 
 /** The schema version a fully migrated store carries in `PRAGMA user_version`. A store above it was written by a newer mem: this one can open it (`runMigrations` leaves it alone) but must not restore it over the live store, whose newer columns it would silently drop. */

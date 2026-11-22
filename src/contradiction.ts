@@ -28,12 +28,9 @@ function reinstatedStatus(fact: Fact): "active" | "pinned" {
   return fact.prior_status === "pinned" ? "pinned" : "active";
 }
 
-/** `prior_status` sentinel on a `contested` fact that `src/narrowing.ts` holds because a newer preference narrows it. An ordinary contest records the status the fact came from (`active` or `pinned`), so `contested` here marks a hold this detector did not place and cannot lift. */
-export const NARROWING_HOLD_PRIOR_STATUS: FactStatus = "contested";
-
-/** Whether `fact` is a narrowing hold: unkeyed, contested, sentinel prior status. The reinstatement pass below must not clear it, because it has no subject bucket to be resolved from and the pass reads that as "never legitimately contested". Only `mem review` lifts the hold. */
+/** Whether `fact` is a narrowing hold: contested with `held_by` naming the newer fact that narrows it. The reinstatement pass below must not clear it, because the hold was placed by src/narrowing.ts, not by this detector, and no subject bucket exists to resolve it from. Only `mem review --promote` (or any write that returns the fact to circulation, see `setFactStatus`) lifts it. */
 export function isNarrowingHold(fact: Fact): boolean {
-  return fact.status === "contested" && fact.subject === null && fact.prior_status === NARROWING_HOLD_PRIOR_STATUS;
+  return fact.status === "contested" && typeof fact.held_by === "string" && fact.held_by.length > 0;
 }
 
 /** One subject+scope bucket that contains two or more distinct values, i.e. a live contradiction. */

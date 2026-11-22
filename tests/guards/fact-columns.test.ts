@@ -38,8 +38,8 @@ describe("guard: a new facts column reaches every hand-maintained list", () => {
   });
 
   it("is selected by the seam's own SELECT and mapped onto the Fact it returns", () => {
-    // Deliberate omissions: the hook path has no reader for these, and `embedding` is appended conditionally by the same SELECT because pulling the blob on a path that runs at every prompt costs more than it returns when no embedding backend is configured. `sightings` joins this set for the same reason `terms_checked_at` is already in it: the hook path (`--hint-format`) only ever surfaces ground truth (active/pinned), and `sightings` exists solely to help a human weigh a `pending` fact in `mem review` -- a status the hook path never reads at all. `text_hash` is a storage-internal dedup key derived from `text`; the Fact interface carries no field for it and no hook-path reader wants it.
-    const notNeededOnHookPath = new Set(["epoch", "status_changed_at", "last_surfaced_at", "embedding", "terms_checked_at", "sightings", "text_hash"]);
+    // Deliberate omissions: the hook path has no reader for these, and `embedding` is appended conditionally by the same SELECT because pulling the blob on a path that runs at every prompt costs more than it returns when no embedding backend is configured. `sightings` joins this set for the same reason `terms_checked_at` is already in it: the hook path (`--hint-format`) only ever surfaces ground truth (active/pinned), and `sightings` exists solely to help a human weigh a `pending` fact in `mem review` -- a status the hook path never reads at all. `text_hash` is a storage-internal dedup key derived from `text`; the Fact interface carries no field for it and no hook-path reader wants it. held_by is only ever set on a contested fact and the hook path reads active and pinned rows only; the captured_* columns have no hook-path reader until the capture-context task populates them.
+    const notNeededOnHookPath = new Set(["epoch", "status_changed_at", "last_surfaced_at", "embedding", "terms_checked_at", "sightings", "text_hash", "held_by", "captured_host", "captured_model", "captured_project"]);
     const seam = src("integration-seam.ts");
     const select = /SELECT id, text[\s\S]*?FROM facts/u.exec(seam)?.[0] ?? "";
     expect(select).not.toBe("");
@@ -70,6 +70,11 @@ describe("guard: a new facts column reaches every hand-maintained list", () => {
       "sightings",
       // A derived hash of `text` that insertFact/updateFact recompute on every write and that only the dedup lookup reads; it is not on the `Fact` interface, so a user edit changes `text` and the hash follows.
       "text_hash",
+      // Written by the status machinery (a narrowing hold, lifted by promote) and by capture-context recording; a user edit of what was stated must not rewrite either.
+      "held_by",
+      "captured_host",
+      "captured_model",
+      "captured_project",
     ]);
     const editable = /const EDITABLE_FACT_FIELDS = \[([^\]]*)\]/u.exec(src("cli.ts"))?.[1] ?? "";
     expect(editable).not.toBe("");

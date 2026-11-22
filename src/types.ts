@@ -58,6 +58,16 @@ export interface Fact {
   readonly prior_status?: FactStatus | null;
   /** ISO 8601 timestamp of the most recent recall that surfaced this fact, or null/absent if it has never been surfaced (or predates this column). Backing field for `listStaleUnsurfacedFacts`'s stale-supersede eligibility check -- an export that dropped this made a restored, previously in-use fact look never-surfaced, so `mem consolidate --stale --apply` would supersede it on the next run. Optional for the same reason as `status_changed_at`: existing `Fact` literals that predate the column keep typechecking. */
   readonly last_surfaced_at?: string | null;
+  /** The id of the newer fact that holds this one `contested` because it narrows or reverses it (src/narrowing.ts), or null/absent when nothing holds it. Replaces the `prior_status = "contested"` sentinel: only a fact still `contested` or `superseded` keeps it, so a hold lifts when the fact returns to circulation. */
+  readonly held_by?: string | null;
+  /** A reference (a file path, a rule name) to the rule file the user wrote this fact into, or null/absent. A codified fact is never injected -- the rule file already carries it -- and clearing this restores injection. */
+  readonly codified_by?: string | null;
+  /** Capture context: the host (Claude Code, Codex, ...) this fact was captured from. Null/absent for a fact captured before the column existed; populated by the capture path, not by the migration. */
+  readonly captured_host?: string | null;
+  /** Capture context: the model that was driving the capturing session. Null/absent for a fact captured before the column existed. */
+  readonly captured_model?: string | null;
+  /** Capture context: the project the capturing session ran in. Null/absent for a fact captured before the column existed. */
+  readonly captured_project?: string | null;
   /** ISO 8601 timestamp of the most recent facet extraction pass over this fact, or null/absent if it predates the column. Backing field for `listFactsNeedingTerms`/`countFactsWithTerms`: a fact whose text is entirely stopwords legitimately extracts zero `fact_terms` rows, and keying "needs extraction" off row absence instead of this column would re-offer it to `mem facets --backfill` forever. Set by `replaceFactTerms` whether or not it has anything to insert -- never by the user, and untouched by `mem edit` unless the edit rewrites the text. */
   readonly terms_checked_at?: string | null;
   /** Count of repeat sightings of a `pending` fact -- a candidate `mem scan-session`/`mem import --from-md` matched to text this fact already holds, restated in a later session or file pass (`src/capture.ts`'s `recordSighting`). Optional/absent for the same reason as the columns above: existing `Fact` object literals that predate the field keep typechecking; readers should treat a missing value the same as `0`. Evidence for a human reading `mem review`'s pending bucket only -- never read by `mem review --promote`, `resolveContradictions`, or any ground-truth surface, so no number of sightings can promote a `pending` fact on its own. */
@@ -97,6 +107,16 @@ export interface NewFact {
   last_surfaced_at?: string | null;
   /** See `Fact.prior_status`. Defaults to `null` when omitted; preserved verbatim by full-fidelity JSON import -- never set by the capture path itself, which always inserts a fact with no prior state. */
   prior_status?: FactStatus | null;
+  /** See `Fact.held_by`. Defaults to `null`; preserved by full-fidelity JSON import once the newer fact is known to exist in the target store. */
+  held_by?: string | null;
+  /** See `Fact.codified_by`. Defaults to `null`. */
+  codified_by?: string | null;
+  /** See `Fact.captured_host`. Defaults to `null`. */
+  captured_host?: string | null;
+  /** See `Fact.captured_model`. Defaults to `null`. */
+  captured_model?: string | null;
+  /** See `Fact.captured_project`. Defaults to `null`. */
+  captured_project?: string | null;
 }
 
 /** Mutable fields for storage.updateFact (src/storage.ts). Omitted fields are left unchanged; an explicit `null` clears a nullable column. `kind`, `source_type`, and `captured_at` are intentionally not editable here -- changing what a fact fundamentally *is* or when it was captured is a new fact, not an edit (see design plan P4: contradiction resolution keys off `captured_at` for precedence, so silently rewriting it would corrupt that history). */
@@ -111,6 +131,8 @@ export interface FactUpdate {
   captureRoot?: string | null;
   anchor?: string | null;
   why?: string | null;
+  /** See `Fact.codified_by`. An explicit `null` clears it and so restores injection. */
+  codified_by?: string | null;
   status?: FactStatus;
   confidence?: number;
   embedding?: Float32Array | null;

@@ -15,7 +15,6 @@ import {
   hasKeepClause,
   holdNarrowed,
   narrowingCues,
-  narrowingHoldNewerId,
   NARROWING_EVENT,
   REVERSAL_CUES,
   type NarrowingPair,
@@ -300,10 +299,10 @@ describe("captureExplicit holds only the hold tier", () => {
     expect(result.narrowedIds).toEqual([older.id]);
     const held = getFactById(db, older.id);
     expect(held?.status).toBe("contested");
-    expect(held?.prior_status).toBe("contested");
+    expect(held?.held_by).toBe(result.fact.id);
+    expect(held?.prior_status).toBe("active");
     const audit = listAuditLogForFact(db, older.id).find((row) => row.event === NARROWING_EVENT);
     expect(audit?.detail).toContain(result.fact.id);
-    expect(narrowingHoldNewerId(db, older.id)).toBe(result.fact.id);
     expect(getFactById(db, result.fact.id)?.status).toBe("active");
   });
 
@@ -373,23 +372,30 @@ describe("a narrowing hold survives contradiction reconciliation (assumption A5)
 });
 
 describe("resolving a narrowing hold through review", () => {
+  let newerId = "";
   function hold(): string {
     const older = seed(BROAD, T_OLD);
-    captureExplicit(db, { text: REVERSED, kind: "preference", root });
+    newerId = captureExplicit(db, { text: REVERSED, kind: "preference", root }).fact.id;
     return older.id;
   }
 
-  it("promote returns the older fact to active", () => {
+  it("promote returns the older fact to active and clears held_by", () => {
     const id = hold();
+    expect(getFactById(db, id)?.held_by).toBe(newerId);
     promotePending(db, id);
-    expect(getFactById(db, id)?.status).toBe("active");
-    expect(isNarrowingHold(getFactById(db, id) as Fact)).toBe(false);
+    const promoted = getFactById(db, id) as Fact;
+    expect(promoted.status).toBe("active");
+    expect(promoted.held_by ?? null).toBeNull();
+    expect(isNarrowingHold(promoted)).toBe(false);
+    expect(reconcileContradictions(db, "epoch_contradiction").map((update) => update.factId)).not.toContain(id);
   });
 
-  it("reject drops the older fact", () => {
+  it("reject drops the older fact and keeps held_by", () => {
     const id = hold();
     rejectPending(db, id);
-    expect(getFactById(db, id)?.status).toBe("superseded");
+    const rejected = getFactById(db, id) as Fact;
+    expect(rejected.status).toBe("superseded");
+    expect(rejected.held_by).toBe(newerId);
   });
 
   it("undo of a reject puts the hold back, and reconciliation still leaves it held", () => {
@@ -398,6 +404,7 @@ describe("resolving a narrowing hold through review", () => {
     undoReject(db, id);
     const restored = getFactById(db, id) as Fact;
     expect(restored.status).toBe("contested");
+    expect(restored.held_by).toBe(newerId);
     expect(isNarrowingHold(restored)).toBe(true);
     reconcileContradictions(db, "epoch_contradiction");
     expect(getFactById(db, id)?.status).toBe("contested");

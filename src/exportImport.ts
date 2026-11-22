@@ -11,7 +11,7 @@ import type { ImportCandidate, ImportOutcome, ImportResult } from "./import.js";
 import { readFileWithErrorMapping, statFileWithErrorMapping } from "./fileUtils.js";
 import { identityMatches, normalizeProjectIdentity } from "./projectIdentity.js";
 import { MS_PER_DAY, parseStrictIsoTimestamp } from "./timeUtils.js";
-import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertFact, setEmbeddingMeta } from "./storage.js";
+import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
 import { FACT_KINDS, FACT_SCOPES, FACT_STATUSES } from "./types.js";
 import type { Fact, FactKind, FactScope, FactSourceType, FactStatus, NewFact } from "./types.js";
 
@@ -42,6 +42,9 @@ interface ParsedEntry {
   /** The `superseded_by` id this entry's export row named, or `null` when absent or not a non-empty string. Not a `NewFact` field (there is no `superseded_by` fact column) so it travels alongside the parsed fact rather than inside it, to be resolved against the post-import store once every fact in the file has landed (`importFromJson`) -- see that function for why per-row resolution during this parse would drop a winner named later in the same file. */
   readonly supersededByRaw: string | null;
 }
+
+/** The optional text columns an export row may carry beyond the core fields, all `string | null` on the wire and absent on an export written before they existed. */
+const OPTIONAL_TEXT_FIELDS = ["held_by", "codified_by", "captured_host", "captured_model", "captured_project"] as const;
 
 /** `text.guess` for a structurally-invalid entry, used only so its `ImportCandidate.text` isn't empty in the reported outcome line -- never used for anything that reaches storage. */
 function textGuess(obj: Record<string, unknown> | null, index: number): string {
@@ -146,6 +149,11 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
     !FACT_STATUSES.includes(obj["prior_status"] as FactStatus)
   ) {
     return fail(`facts[${index}] has invalid "prior_status" ${JSON.stringify(obj["prior_status"])}`);
+  }
+  for (const field of OPTIONAL_TEXT_FIELDS) {
+    if (obj[field] !== undefined && obj[field] !== null && typeof obj[field] !== "string") {
+      return fail(`facts[${index}] has a non-string, non-null "${field}"`);
+    }
   }
   if (obj["confidence"] !== undefined && typeof obj["confidence"] !== "number") {
     return fail(`facts[${index}] has a non-numeric "confidence"`);
@@ -280,6 +288,15 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
     newFact.prior_status = obj["prior_status"] as FactStatus;
   } else if (obj["prior_status"] === null) {
     newFact.prior_status = null;
+  }
+  // `held_by` is kept here as the export named it and verified against the target store after the whole file is inserted (`importFromJson`): the newer fact may sit later in the same file.
+  for (const field of OPTIONAL_TEXT_FIELDS) {
+    const value = obj[field];
+    if (typeof value === "string") {
+      newFact[field] = value;
+    } else if (value === null) {
+      newFact[field] = null;
+    }
   }
 
   // Apply the same structural guards every other write path enforces (capture.ts's `validateFactFieldsOrThrow` -- text/subject length limits, subject/value pairing). This is reused, not redefined, so the limits/rules can never drift out of sync with captureExplicit/captureSuggested/mem edit. Deliberately does NOT touch status/confidence: this module's full-fidelity round-trip contract (see header comment) is unaffected -- only structural shape is gated here, not trust level. Deliberately does NOT call `validateFactEditOrThrow` (which additionally enforces `validateAnchorSyntax`'s CLI-facing arity check): that check exists only because `mem remember`/ `mem edit` parse the anchor out of a flat CLI string with a fixed delimiter scheme, where a multi-word `file-contains`/`file-not-contains` substring would be ambiguous to parse. A JSON `anchor` field is already a structured, unambiguous string -- there's no parsing step for a multi-word substring to be ambiguous in -- so the arity check does not apply here, and skipping it restores json-import's original documented exemption (a previously-exported fact with a multi-word substring anchor must round-trip back in). `anchors.ts`'s `evaluateAnchor` never throws on a malformed or unrecognized anchor regardless of arity -- it safely returns `"unverified"` -- so this exemption carries no crash risk at evaluation time.
@@ -521,6 +538,8 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
   });
 
   const insertedFacts = new Map<number, Fact>();
+  // Imported holds whose newer fact is not in the target store, keyed by row index: the hold is dropped and the outcome reports it.
+  const droppedHolds = new Map<number, string>();
   // Ids that were absent during classification above but present by the time the write lock was taken -- i.e. a concurrent import inserted them in between. See the re-check inside the transaction for why they are recorded rather than allowed to fail.
   const lateDuplicates = new Set<number>();
   const tx = db.transaction((): void => {
@@ -567,6 +586,25 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       });
     }
 
+    // A hold only means something while the fact that narrows the held one exists here, so a `held_by` naming an id this store does not have is cleared and reported rather than imported as a hold nothing can ever explain or lift.
+    for (const { index, newFact } of toInsert) {
+      const claimed = newFact.held_by;
+      if (typeof claimed !== "string" || lateDuplicates.has(index) || getFactById(db, claimed) !== undefined) {
+        continue;
+      }
+      setFactHeldBy(db, newFact.id, null);
+      droppedHolds.set(index, claimed);
+      insertAuditLog(db, {
+        event: "json_import_hold_dropped",
+        factId: newFact.id,
+        detail: `dropped held_by ${claimed}: that fact is not in this store`,
+      });
+      const refreshed = getFactById(db, newFact.id);
+      if (refreshed !== undefined) {
+        insertedFacts.set(index, refreshed);
+      }
+    }
+
     // Adopting the envelope's model only when a fact carrying one of its vectors actually landed: recording a model for a store that ended up with zero vectors from this import would claim provenance for nothing.
     if (adoptableEmbeddingMeta !== null && insertedAnyEmbedding) {
       setEmbeddingMeta(db, adoptableEmbeddingMeta);
@@ -587,7 +625,13 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
     if (fact === undefined) {
       throw new Error(`exportImport: importFromJson failed to read back an inserted fact at index ${index}`);
     }
-    outcomes[index] = { status: "imported", candidate: candidates[index] as ImportCandidate, fact };
+    const droppedHeldBy = droppedHolds.get(index);
+    outcomes[index] = {
+      status: "imported",
+      candidate: candidates[index] as ImportCandidate,
+      fact,
+      ...(droppedHeldBy !== undefined ? { droppedHeldBy } : {}),
+    };
   }
 
   return { filePath, candidates, outcomes: outcomes as ImportOutcome[] };
