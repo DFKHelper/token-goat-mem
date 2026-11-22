@@ -1,4 +1,4 @@
-/** Tests for src/narrowing.ts: the detector, the capture hold, the `mem consolidate --narrowing` dry run, and the contradiction.ts reinstatement guard. Every fixture sentence is HAND-DERIVED: written for this file, not copied from any store, and the expectations come from the rule in the module doc, not from running the matcher on its own output. Real store, temp dir, no counted ops. */
+/** Tests for src/narrowing.ts: the two-tier detector, the capture hold, the `mem consolidate --narrowing` dry run, the review listing, and the contradiction.ts reinstatement guard. Every fixture sentence and topic set is HAND-DERIVED: written for this file, mirroring no stored preference, with expectations taken from the rule in the module doc and never from running the matcher on its own output. Real store, temp dir, no counted ops. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,36 +7,90 @@ import type Database from "better-sqlite3";
 
 import { captureExplicit } from "../src/capture.js";
 import { topicKeys } from "../src/consolidate.js";
-import { detectContradictions, getGroundTruthFacts, resolveContradictions } from "../src/contradiction.js";
+import { detectContradictions, getGroundTruthFacts, isNarrowingHold, resolveContradictions } from "../src/contradiction.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
-import { evaluateNarrowing, findNarrowingPairs, narrowingCues, NARROWING_EVENT } from "../src/narrowing.js";
-import { reconcileContradictions } from "../src/reviewActions.js";
+import {
+  evaluateNarrowing,
+  findNarrowingPairs,
+  hasKeepClause,
+  holdNarrowed,
+  narrowingCues,
+  narrowingHoldNewerId,
+  NARROWING_EVENT,
+  REVERSAL_CUES,
+  type NarrowingPair,
+} from "../src/narrowing.js";
+import { promotePending, reconcileContradictions, rejectPending, undoReject } from "../src/reviewActions.js";
 import { getFactById, insertFact } from "../src/storage.js";
-import type { Fact, FactKind } from "../src/types.js";
+import type { Fact, FactKind, FactSourceType } from "../src/types.js";
 import { runCli } from "./support/cli.js";
 import { copyTemplateStore, openTemplateStore } from "./support/templateStore.js";
 
 const BROAD = "Run every task and subtask on the smallest model available.";
-const NARROWER = "Run only lookups on the smallest model available, except writing and review tasks, which may use a larger model.";
+const REVERSED = "No longer run every task and subtask on the smallest model available; use a larger model instead.";
+const CARVE_OUT = "Run only lookups on the smallest model available, except writing and review tasks, which may use a larger model.";
+const KEEPING = "No longer run every task and subtask on the smallest model available, but keep it for lookups.";
+
+const T_OLD = "2026-10-01T00:00:00.000Z";
+const T_NEW = "2026-11-01T00:00:00.000Z";
 
 let root: string;
 let db: Database.Database;
 
-function seed(text: string, capturedAt: string, options: { kind?: FactKind; status?: Fact["status"]; subject?: string; value?: string; scope?: Fact["scope"] } = {}): Fact {
+interface SeedOptions {
+  kind?: FactKind;
+  status?: Fact["status"];
+  subject?: string;
+  value?: string;
+  scope?: Fact["scope"];
+  source?: FactSourceType;
+}
+
+function seed(text: string, capturedAt: string, options: SeedOptions = {}): Fact {
   return insertFact(db, {
     text,
     kind: options.kind ?? "preference",
     scope: options.scope ?? "global",
-    source_type: "user",
+    source_type: options.source ?? "user",
     captured_at: capturedAt,
     ...(options.status !== undefined ? { status: options.status } : {}),
     ...(options.subject !== undefined ? { subject: options.subject, value: options.value ?? "x" } : {}),
   });
 }
 
-function pairsFor(): string[] {
-  return findNarrowingPairs(db).map((pair) => `${pair.older.id}>${pair.newer.id}`);
+/** Ids of every pair the store-wide dry run lists, optionally only those of one tier. */
+function pairsFor(tier?: NarrowingPair["tier"]): string[] {
+  return findNarrowingPairs(db)
+    .filter((pair) => tier === undefined || pair.tier === tier)
+    .map((pair) => `${pair.older.id}>${pair.newer.id}`);
 }
+
+/** `count` distinct topic terms sharing `prefix`, so two sets built with the same prefix overlap by their lower indexes. */
+function terms(prefix: string, count: number): ReadonlySet<string> {
+  return new Set(Array.from({ length: count }, (_, index) => `${prefix}${index}`));
+}
+
+/** `terms(prefix, count)` plus three terms only the newer fact has, so a full-coverage set is not a near-restatement. */
+function wide(prefix: string, count: number): ReadonlySet<string> {
+  return new Set([...terms(prefix, count), "x0", "x1", "x2"]);
+}
+
+/** Runs the evaluator on two fresh facts with hand-set topic sets, so a threshold is tested alone. */
+function evaluate(
+  newerText: string,
+  olderText: string,
+  newerTopics: ReadonlySet<string>,
+  olderTopics: ReadonlySet<string>,
+  options: { newerSource?: FactSourceType; newerAt?: string; olderAt?: string } = {}
+): NarrowingPair | null {
+  const older = seed(olderText, options.olderAt ?? T_OLD);
+  const newer = seed(newerText, options.newerAt ?? T_NEW, { source: options.newerSource ?? "user" });
+  return evaluateNarrowing(newer, older, newerTopics, olderTopics);
+}
+
+const REVERSAL_TEXT = "Use pnpm instead of npm for installs.";
+const CARVE_TEXT = "Use pnpm except in the docs folder.";
+const OLDER_TEXT = "Use npm for installs.";
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "mem-narrowing-"));
@@ -63,114 +117,233 @@ describe("narrowingCues", () => {
   it("matches whole tokens, never substrings", () => {
     expect(narrowingCues("Lonely onlyness and exceptional sloths")).toEqual([]);
   });
+
+  it("treats exactly the reversal cues as reversals and every carve-out cue as not", () => {
+    expect([...REVERSAL_CUES].sort()).toEqual(["anymore", "instead", "no longer", "no more", "rather than"]);
+    for (const carveOut of ["only", "except", "unless", "excluding", "exception", "other than", "but not"]) {
+      expect(REVERSAL_CUES.has(carveOut)).toBe(false);
+    }
+  });
+
+  it("finds a keep or still clause as whole tokens", () => {
+    expect(hasKeepClause("Keep the old rule for lookups")).toBe(true);
+    expect(hasKeepClause("It is still required")).toBe(true);
+    expect(hasKeepClause("Run the bookkeeping job and the stillness check")).toBe(false);
+  });
 });
 
 describe("findNarrowingPairs: must flip", () => {
-  it("flags a broad older rule that a newer rule restricts to a subset with an exception", () => {
-    const older = seed(BROAD, "2026-10-01T00:00:00.000Z");
-    const newer = seed(NARROWER, "2026-11-01T00:00:00.000Z");
-    expect(pairsFor()).toEqual([`${older.id}>${newer.id}`]);
+  it("holds a broad older rule that a newer user rule reverses", () => {
+    const older = seed(BROAD, T_OLD);
+    const newer = seed(REVERSED, T_NEW);
+    expect(pairsFor("hold")).toEqual([`${older.id}>${newer.id}`]);
   });
 
-  it("names the cues and shared topics in the pair", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z");
-    seed(NARROWER, "2026-11-01T00:00:00.000Z");
+  it("lists a carve-out in the report tier only", () => {
+    const older = seed(BROAD, T_OLD);
+    const newer = seed(CARVE_OUT, T_NEW);
+    expect(pairsFor("report")).toEqual([`${older.id}>${newer.id}`]);
+    expect(pairsFor("hold")).toEqual([]);
+  });
+
+  it("names the tier, cues and shared topics in the pair", () => {
+    seed(BROAD, T_OLD);
+    seed(REVERSED, T_NEW);
     const [pair] = findNarrowingPairs(db);
-    expect(pair?.cues).toEqual(["only", "except"]);
+    expect(pair?.tier).toBe("hold");
+    expect(pair?.cues).toEqual(["instead", "no longer"]);
     expect(pair?.sharedTopics.length).toBeGreaterThanOrEqual(2);
   });
 });
 
-describe("findNarrowingPairs: must not flip", () => {
+describe("findNarrowingPairs: must not hold", () => {
   it("leaves two compatible same-topic preferences alone (commit subjects and commit bodies)", () => {
-    seed("Keep commit subjects under fifty characters in the imperative mood.", "2026-10-01T00:00:00.000Z");
-    seed("Wrap commit bodies at seventy two characters and explain why only, never how.", "2026-11-01T00:00:00.000Z");
+    seed("Keep commit subjects under fifty characters in the imperative mood.", T_OLD);
+    seed("Wrap commit bodies at seventy two characters and explain why only, never how.", T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("leaves two preferences that share words but not topic alone", () => {
-    seed("Run the formatter before every commit.", "2026-10-01T00:00:00.000Z");
-    seed("Use only the staging database when running migrations, except for read replicas.", "2026-11-01T00:00:00.000Z");
+    seed("Run the formatter before every commit.", T_OLD);
+    seed("Use only the staging database when running migrations, except for read replicas.", T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("leaves a newer preference that only restates the older one alone", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z");
-    seed("Run every task and subtask on the smallest model available, only.", "2026-11-01T00:00:00.000Z");
+    seed(BROAD, T_OLD);
+    seed("Run every task and subtask on the smallest model available, only.", T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("leaves a newer preference with no cue alone", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z");
-    seed("Run read-only lookups on the smallest model available and use a larger model for writing and review.", "2026-11-01T00:00:00.000Z");
+    seed(BROAD, T_OLD);
+    seed("Run read-only lookups on the smallest model available and use a larger model for writing and review.", T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("never touches a pinned older fact", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z", { status: "pinned" });
-    seed(NARROWER, "2026-11-01T00:00:00.000Z");
+    seed(BROAD, T_OLD, { status: "pinned" });
+    seed(REVERSED, T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("ignores keyed facts, which belong to detectContradictions", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z", { subject: "model-tier" });
-    seed(NARROWER, "2026-11-01T00:00:00.000Z");
+    seed(BROAD, T_OLD, { subject: "model-tier" });
+    seed(REVERSED, T_NEW);
     expect(pairsFor()).toEqual([]);
   });
 
   it("ignores other kinds and a different scope family", () => {
-    seed(BROAD, "2026-10-01T00:00:00.000Z", { kind: "decision" });
-    seed(NARROWER, "2026-11-01T00:00:00.000Z");
+    seed(BROAD, T_OLD, { kind: "decision" });
+    seed(REVERSED, T_NEW);
     expect(pairsFor()).toEqual([]);
     seed(BROAD, "2026-10-02T00:00:00.000Z", { scope: "project" });
     expect(pairsFor()).toEqual([]);
   });
 
-  it("needs the narrower fact to be the newer one", () => {
-    seed(NARROWER, "2026-10-01T00:00:00.000Z");
-    seed(BROAD, "2026-11-01T00:00:00.000Z");
-    expect(pairsFor()).toEqual([]);
+  it("drops a cue the older text already carries", () => {
+    const older = seed("Run only the unit tests on the smallest model available for every task.", T_OLD);
+    const newer = seed("Run only the unit tests on the smallest model available for every subtask and review.", T_NEW);
+    expect(evaluateNarrowing(newer, older, topicKeys(db, newer.id), topicKeys(db, older.id))).toBeNull();
   });
 
-  it("drops a cue the older text already carries", () => {
-    const older = seed("Run only the unit tests on the smallest model available for every task.", "2026-10-01T00:00:00.000Z");
-    const newer = seed("Run only the unit tests on the smallest model available for every subtask and review.", "2026-11-01T00:00:00.000Z");
-    expect(evaluateNarrowing(newer, older, topicKeys(db, newer.id), topicKeys(db, older.id))).toBeNull();
+  it("does not hold a carve-out, even one that shares every topic term", () => {
+    seed(BROAD, T_OLD);
+    seed(CARVE_OUT, T_NEW);
+    const result = captureExplicit(db, { text: "Run only lookups on the smallest model available, except for review work.", kind: "preference", root });
+    expect(result.narrowedIds).toBeUndefined();
+    expect(pairsFor("hold")).toEqual([]);
+  });
+
+  it("does not hold on a newer fact that says keep, though it carries a reversal cue", () => {
+    const older = seed(BROAD, T_OLD);
+    const newer = seed(KEEPING, T_NEW);
+    expect(narrowingCues(KEEPING)).toContain("no longer");
+    expect(pairsFor("hold")).toEqual([]);
+    expect(pairsFor("report")).toEqual([`${older.id}>${newer.id}`]);
+  });
+
+  it("does not hold on a newer fact that did not come from the user", () => {
+    const older = seed(BROAD, T_OLD);
+    const newer = seed(REVERSED, T_NEW, { source: "derived" });
+    expect(pairsFor("hold")).toEqual([]);
+    expect(pairsFor("report")).toEqual([`${older.id}>${newer.id}`]);
   });
 });
 
-describe("captureExplicit holds the narrowed fact", () => {
+describe("evaluateNarrowing: each rule alone", () => {
+  it("needs the newer fact to be newer, by parsed time", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4), { newerAt: T_OLD, olderAt: T_NEW })).toBeNull();
+    expect(evaluate("Use pnpm instead of npm for every install.", OLDER_TEXT, wide("t", 4), terms("t", 4))).not.toBeNull();
+  });
+
+  it("orders mixed UTC offsets by the instant, not the string", () => {
+    // 00:30 at +02:00 is 22:30Z the day before, so it is the EARLIER instant although its string sorts later.
+    const earlierInstant = "2026-10-01T00:30:00.000+02:00";
+    const laterInstant = "2026-10-01T00:00:00.000Z";
+    const forward = evaluate(REVERSAL_TEXT, OLDER_TEXT, terms("t", 4), terms("t", 3), { olderAt: earlierInstant, newerAt: laterInstant });
+    expect(forward?.tier).toBe("hold");
+    expect(evaluate("Use pnpm instead of npm for each install.", "Use npm for each install.", terms("t", 4), terms("t", 3), { olderAt: laterInstant, newerAt: earlierInstant })).toBeNull();
+  });
+
+  it("refuses a pair when a timestamp does not parse", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4), { newerAt: "not a time" })).toBeNull();
+  });
+
+  it("needs MIN_SHARED_TOPICS shared terms, even at full coverage", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 1), terms("t", 1))).toBeNull();
+    expect(evaluate("Use pnpm instead of npm everywhere.", OLDER_TEXT, wide("t", 2), terms("t", 2))).not.toBeNull();
+  });
+
+  it("holds at the hold coverage and reports just under it", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, terms("t", 2), terms("t", 4))?.tier).toBe("hold");
+    expect(evaluate("Use pnpm instead of npm in CI.", "Use npm in CI.", terms("t", 2), terms("t", 5))?.tier).toBe("report");
+  });
+
+  it("divides by the older topic set, so a short newer fact cannot hold a long older one", () => {
+    const pair = evaluate("Use pnpm instead of npm in scripts.", "Use npm in scripts.", terms("t", 2), terms("t", 6));
+    expect(pair?.tier).toBe("report");
+    expect(pair?.coverage).toBeCloseTo(2 / 6, 5);
+  });
+
+  it("lists at the report floor and drops just under it", () => {
+    expect(evaluate("Use pnpm instead of npm in builds.", "Use npm in builds.", terms("t", 3), terms("t", 10))?.tier).toBe("report");
+    expect(evaluate("Use pnpm instead of npm in images.", "Use npm in images.", terms("t", 2), terms("t", 7))).toBeNull();
+  });
+
+  it("treats a near-restatement as the duplicate pass's case", () => {
+    const olderTopics = terms("t", 5);
+    expect(evaluate("Use pnpm instead of npm for tools.", "Use npm for tools.", new Set([...olderTopics, "extra0"]), olderTopics)).toBeNull();
+    expect(evaluate("Use pnpm instead of npm for hooks.", "Use npm for hooks.", new Set([...olderTopics, "extra0", "extra1"]), olderTopics)).not.toBeNull();
+  });
+
+  it("holds only for a reversal cue, and reports a carve-out cue at the same coverage", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4))?.tier).toBe("hold");
+    expect(evaluate(CARVE_TEXT, "Use npm for the docs folder.", wide("t", 4), terms("t", 4))?.tier).toBe("report");
+  });
+
+  it("holds only a user-sourced newer fact", () => {
+    expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4), { newerSource: "user" })?.tier).toBe("hold");
+    expect(evaluate("Use pnpm instead of npm for docs.", "Use npm for docs.", wide("t", 4), terms("t", 4), { newerSource: "derived" })?.tier).toBe("report");
+  });
+
+  it("does not hold when the newer text says keep or still", () => {
+    expect(evaluate("Use pnpm instead of npm, but keep npm for the docs.", "Use npm for the docs.", wide("t", 4), terms("t", 4))?.tier).toBe("report");
+    expect(evaluate("Use pnpm instead of npm; npm is still fine for scripts.", "Use npm for scripts.", wide("t", 4), terms("t", 4))?.tier).toBe("report");
+  });
+});
+
+describe("captureExplicit holds only the hold tier", () => {
   it("marks the older fact contested with an audit row naming the newer one", () => {
-    const older = seed(BROAD, "2026-10-01T00:00:00.000Z");
-    const result = captureExplicit(db, { text: NARROWER, kind: "preference", root });
+    const older = seed(BROAD, T_OLD);
+    const result = captureExplicit(db, { text: REVERSED, kind: "preference", root });
     expect(result.narrowedIds).toEqual([older.id]);
     const held = getFactById(db, older.id);
     expect(held?.status).toBe("contested");
     expect(held?.prior_status).toBe("contested");
     const audit = listAuditLogForFact(db, older.id).find((row) => row.event === NARROWING_EVENT);
     expect(audit?.detail).toContain(result.fact.id);
+    expect(narrowingHoldNewerId(db, older.id)).toBe(result.fact.id);
     expect(getFactById(db, result.fact.id)?.status).toBe("active");
   });
 
-  it("holds nothing for a compatible capture, and reports no narrowedIds", () => {
-    const older = seed("Keep commit subjects under fifty characters in the imperative mood.", "2026-10-01T00:00:00.000Z");
+  it("leaves the older fact active for a carve-out capture, and reports no narrowedIds", () => {
+    const older = seed(BROAD, T_OLD);
+    const result = captureExplicit(db, { text: CARVE_OUT, kind: "preference", root });
+    expect(result.narrowedIds).toBeUndefined();
+    expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+
+  it("holds nothing for a compatible capture", () => {
+    const older = seed("Keep commit subjects under fifty characters in the imperative mood.", T_OLD);
     const result = captureExplicit(db, { text: "Wrap commit bodies at seventy two characters and explain why only, never how.", kind: "preference", root });
     expect(result.narrowedIds).toBeUndefined();
     expect(getFactById(db, older.id)?.status).toBe("active");
   });
 
   it("holds nothing when the capture is a reaffirmation of the older fact", () => {
-    const older = seed(BROAD, "2026-10-01T00:00:00.000Z");
+    const older = seed(BROAD, T_OLD);
     const result = captureExplicit(db, { text: BROAD, kind: "preference", root });
     expect(result.reaffirmed).toBe(true);
     expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+
+  it("refuses to hold a report-tier pair even when handed one directly", () => {
+    const older = seed(BROAD, T_OLD);
+    const newer = seed(CARVE_OUT, T_NEW);
+    const [pair] = findNarrowingPairs(db);
+    expect(pair?.tier).toBe("report");
+    expect(holdNarrowed(db, pair as NarrowingPair)).toBe(false);
+    expect(getFactById(db, older.id)?.status).toBe("active");
+    expect(listAuditLogForFact(db, older.id).some((row) => row.event === NARROWING_EVENT)).toBe(false);
+    expect(newer.id).not.toBe(older.id);
   });
 });
 
 describe("a narrowing hold survives contradiction reconciliation (assumption A5)", () => {
   function hold(): string {
-    const older = seed(BROAD, "2026-10-01T00:00:00.000Z");
-    captureExplicit(db, { text: NARROWER, kind: "preference", root });
+    const older = seed(BROAD, T_OLD);
+    captureExplicit(db, { text: REVERSED, kind: "preference", root });
     return older.id;
   }
 
@@ -190,7 +363,7 @@ describe("a narrowing hold survives contradiction reconciliation (assumption A5)
   });
 
   it("is still reinstated when the contested status came from an ordinary unkeyed fact with no hold sentinel", () => {
-    const stray = seed("A stranded contested note with no key.", "2026-10-01T00:00:00.000Z", { status: "contested" });
+    const stray = seed("A stranded contested note with no key.", T_OLD, { status: "contested" });
     expect(detectContradictions([stray]).updates.map((update) => update.nextStatus)).toEqual(["active"]);
   });
 
@@ -199,7 +372,39 @@ describe("a narrowing hold survives contradiction reconciliation (assumption A5)
   }
 });
 
-describe("mem consolidate --narrowing", () => {
+describe("resolving a narrowing hold through review", () => {
+  function hold(): string {
+    const older = seed(BROAD, T_OLD);
+    captureExplicit(db, { text: REVERSED, kind: "preference", root });
+    return older.id;
+  }
+
+  it("promote returns the older fact to active", () => {
+    const id = hold();
+    promotePending(db, id);
+    expect(getFactById(db, id)?.status).toBe("active");
+    expect(isNarrowingHold(getFactById(db, id) as Fact)).toBe(false);
+  });
+
+  it("reject drops the older fact", () => {
+    const id = hold();
+    rejectPending(db, id);
+    expect(getFactById(db, id)?.status).toBe("superseded");
+  });
+
+  it("undo of a reject puts the hold back, and reconciliation still leaves it held", () => {
+    const id = hold();
+    rejectPending(db, id);
+    undoReject(db, id);
+    const restored = getFactById(db, id) as Fact;
+    expect(restored.status).toBe("contested");
+    expect(isNarrowingHold(restored)).toBe(true);
+    reconcileContradictions(db, "epoch_contradiction");
+    expect(getFactById(db, id)?.status).toBe("contested");
+  });
+});
+
+describe("mem consolidate --narrowing and mem review", () => {
   let home: string;
 
   beforeEach(() => {
@@ -215,19 +420,33 @@ describe("mem consolidate --narrowing", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it("lists the pair by id without fact text and changes nothing", async () => {
+  it("lists each pair with its tier and cue, without fact text, and changes nothing", async () => {
     const { openStorage } = await import("../src/storage.js");
     const store = openStorage(resolveDbPath());
-    const older = insertFact(store, { text: BROAD, kind: "preference", scope: "global", source_type: "user", captured_at: "2026-10-01T00:00:00.000Z" });
-    const newer = insertFact(store, { text: NARROWER, kind: "preference", scope: "global", source_type: "user", captured_at: "2026-11-01T00:00:00.000Z" });
+    const older = insertFact(store, { text: BROAD, kind: "preference", scope: "global", source_type: "user", captured_at: T_OLD });
+    const carve = insertFact(store, { text: CARVE_OUT, kind: "preference", scope: "global", source_type: "user", captured_at: T_NEW });
     store.close();
     const result = await runCli(["consolidate", "--narrowing", "--dry-run"]);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(`older ${older.id}  newer ${newer.id}`);
+    expect(result.stdout).toContain(`tier=report  older ${older.id}  newer ${carve.id}`);
+    expect(result.stdout).toContain("cues=only,except");
     expect(result.stdout).not.toContain("smallest model");
     const after = openStorage(resolveDbPath());
     expect(getFactById(after, older.id)?.status).toBe("active");
     after.close();
+  });
+
+  it("names the newer fact beside a held preference in mem review", async () => {
+    const { openStorage } = await import("../src/storage.js");
+    const store = openStorage(resolveDbPath());
+    const older = insertFact(store, { text: BROAD, kind: "preference", scope: "global", source_type: "user", captured_at: T_OLD });
+    const result = captureExplicit(store, { text: REVERSED, kind: "preference", root });
+    store.close();
+    const review = await runCli(["review", "--section", "contested"]);
+    expect(review.exitCode).toBe(0);
+    expect(review.stdout).toContain(older.id);
+    expect(review.stdout).toContain(`newer preference ${result.fact.id} reverses it`);
+    expect(review.stdout).toContain(`mem review --promote ${older.id}`);
   });
 
   it("refuses --apply and --dry-run on the other passes", async () => {

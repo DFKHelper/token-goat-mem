@@ -1,10 +1,10 @@
-/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms covering at least {@link MIN_OVERLAP} of the smaller topic set, not a near-restatement, and a cue the older text does not already carry. The hold is `contested` with the {@link NARROWING_HOLD_PRIOR_STATUS} sentinel (see src/contradiction.ts), lifted only by `mem review`. */
+/** Narrowing detection: an older broad preference that a newer one restricts to a subset or reverses. `detectContradictions` keys on an exact normalized `subject`, so two free-text preferences (subject and value both null) can never meet there; this module covers that gap with the topic facets `mem` already stores and a cue in the newer text. Deterministic, no model. The costly error is a false accept: a contested fact is withheld from injection, so flagging a compatible fact silently loses a real preference. Every gate below therefore errs toward missing a pair: same kind and scope family, both unkeyed, older plain `active` (never pinned), a strictly newer capture, at least {@link MIN_SHARED_TOPICS} shared topic terms, not a near-restatement, and a cue the older text does not already carry. A pair then lands in one of two tiers. `hold` (the only tier a capture acts on) needs a user-sourced newer fact, a reversal cue (no longer, anymore, instead, rather than, no more), shared terms covering at least {@link HOLD_COVERAGE} of the OLDER fact's topic set, and no keep or still clause. `report` is everything else that has a cue and covers at least {@link REPORT_COVERAGE}: carve-out cues (except, unless, only, but not) usually refine a rule rather than reverse it, so they are listed by `mem consolidate --narrowing` for a human and never change a status. The hold is `contested` with the {@link NARROWING_HOLD_PRIOR_STATUS} sentinel (see src/contradiction.ts), lifted only by `mem review`. */
 
 import type Database from "better-sqlite3";
 
 import { comparabilityKey, jaccard, topicKeys } from "./consolidate.js";
 import { computeProjectIdentityGroups, NARROWING_HOLD_PRIOR_STATUS } from "./contradiction.js";
-import { insertAuditLog } from "./db.js";
+import { insertAuditLog, listAuditLogForFact } from "./db.js";
 import { getFactById, listFacts, setFactStatus } from "./storage.js";
 import type { Fact } from "./types.js";
 
@@ -14,8 +14,11 @@ export const NARROWING_EVENT = "narrowing_contested";
 /** Topic terms the two facts must share before they count as one topic: one shared word is vocabulary, not subject matter. */
 export const MIN_SHARED_TOPICS = 2;
 
-/** Shared terms over the smaller topic set: the newer text restricting the older one reuses most of the older one's subject matter. */
-export const MIN_OVERLAP = 0.5;
+/** Hold floor: shared terms over the OLDER fact's topic set. Dividing by the smaller set let a short newer fact cover a long multi-clause older one and hold clauses it never mentions. */
+export const HOLD_COVERAGE = 0.5;
+
+/** Report floor: below this the pair is not listed at all. */
+export const REPORT_COVERAGE = 0.3;
 
 /** At or above this Jaccard the newer fact restates the older one; that is the duplicate pass's case, not a narrowing. */
 export const RESTATEMENT_JACCARD = 0.8;
@@ -25,6 +28,12 @@ const CUE_TOKENS: ReadonlySet<string> = new Set(["only", "except", "unless", "in
 
 /** Two-token cues, joined by one space. */
 const CUE_PHRASES: readonly string[] = ["no longer", "no more", "rather than", "other than", "but not"];
+
+/** The cues that say the older rule stopped applying. Every other cue marks a carve-out, which leaves the older rule standing for what it does not except. */
+export const REVERSAL_CUES: ReadonlySet<string> = new Set(["no longer", "anymore", "instead", "rather than", "no more"]);
+
+/** A newer text carrying one of these keeps the older rule on purpose, so it is never a reversal. */
+const KEEP_TOKENS: ReadonlySet<string> = new Set(["keep", "keeps", "keeping", "still"]);
 
 /** Lowercase word tokens, the same shape `polaritySignature` uses, kept local so a retrieval tokenizer change cannot move this detector. */
 function words(text: string): string[] {
@@ -46,14 +55,30 @@ export function narrowingCues(text: string): string[] {
   return cues;
 }
 
+/** Whether `text` says to keep or still apply something. */
+export function hasKeepClause(text: string): boolean {
+  return words(text).some((token) => KEEP_TOKENS.has(token));
+}
+
+/** What a pair earns: `hold` is acted on by a capture, `report` is only listed. */
+export type NarrowingTier = "hold" | "report";
+
 /** One older fact a newer fact narrows. */
 export interface NarrowingPair {
   readonly older: Fact;
   readonly newer: Fact;
+  readonly tier: NarrowingTier;
   /** Topic terms both facts carry, sorted. */
   readonly sharedTopics: readonly string[];
+  /** Shared topic terms over the older fact's topic set. */
+  readonly coverage: number;
   /** Cues found in the newer text and absent from the older text. */
   readonly cues: readonly string[];
+}
+
+/** Epoch milliseconds of a stored ISO timestamp, NaN when it does not parse. Parsed, never string-compared: imported facts carry mixed offsets. */
+function capturedMs(fact: Fact): number {
+  return Date.parse(fact.captured_at);
 }
 
 /** A fact the pass may reason about at all: an unkeyed preference. Keyed facts belong to `detectContradictions`. */
@@ -69,12 +94,12 @@ export function evaluateNarrowing(newer: Fact, older: Fact, newerTopics: Readonl
   if (older.status !== "active" || (newer.status !== "active" && newer.status !== "pinned")) {
     return null;
   }
-  if (newer.captured_at <= older.captured_at) {
+  if (!(capturedMs(newer) > capturedMs(older))) {
     return null;
   }
   const sharedTopics = [...newerTopics].filter((term) => olderTopics.has(term)).sort();
-  const smaller = Math.min(newerTopics.size, olderTopics.size);
-  if (sharedTopics.length < MIN_SHARED_TOPICS || smaller === 0 || sharedTopics.length / smaller < MIN_OVERLAP) {
+  const coverage = olderTopics.size === 0 ? 0 : sharedTopics.length / olderTopics.size;
+  if (sharedTopics.length < MIN_SHARED_TOPICS || coverage < REPORT_COVERAGE) {
     return null;
   }
   if (jaccard(newerTopics, olderTopics) >= RESTATEMENT_JACCARD) {
@@ -82,7 +107,12 @@ export function evaluateNarrowing(newer: Fact, older: Fact, newerTopics: Readonl
   }
   const olderCues = new Set(narrowingCues(older.text));
   const cues = narrowingCues(newer.text).filter((cue) => !olderCues.has(cue));
-  return cues.length === 0 ? null : { older, newer, sharedTopics, cues };
+  if (cues.length === 0) {
+    return null;
+  }
+  const holds =
+    newer.source_type === "user" && coverage >= HOLD_COVERAGE && cues.some((cue) => REVERSAL_CUES.has(cue)) && !hasKeepClause(newer.text);
+  return { older, newer, tier: holds ? "hold" : "report", sharedTopics, coverage, cues };
 }
 
 /** Every pair in `facts` where the later fact narrows the earlier one, oldest fact first. Reads only the facts and `topicsOf`; writes nothing. */
@@ -129,16 +159,30 @@ export function formatNarrowingPairs(pairs: readonly NarrowingPair[]): string {
   if (pairs.length === 0) {
     return "no narrowing pairs found (dry run, nothing changed)";
   }
-  const lines = [`${pairs.length} narrowing pair${pairs.length === 1 ? "" : "s"}: an older preference restricted or reversed by a newer one (dry run, nothing changed)`];
-  for (const { older, newer, sharedTopics, cues } of pairs) {
-    lines.push(`  older ${older.id}  newer ${newer.id}  kind=${older.kind} scope=${older.scope}  shared-topics=${sharedTopics.length}  cues=${cues.join(",")}`);
+  const lines = [`${pairs.length} narrowing pair${pairs.length === 1 ? "" : "s"}: an older preference a newer one reverses (tier hold) or carves an exception out of (tier report) (dry run, nothing changed)`];
+  for (const { older, newer, tier, sharedTopics, coverage, cues } of pairs) {
+    lines.push(`  tier=${tier}  older ${older.id}  newer ${newer.id}  kind=${older.kind} scope=${older.scope}  shared-topics=${sharedTopics.length}  coverage=${coverage.toFixed(2)}  cues=${cues.join(",")}`);
   }
-  lines.push("a new explicit capture holds the older fact contested on its own; `mem review --promote <id>` keeps it, `--reject` drops it");
+  lines.push("tier hold: a new explicit capture holds the older fact contested on its own; `mem review --promote <id>` keeps it, `--reject` drops it");
+  lines.push("tier report: listed for you to review; no status ever changes, and the older rule stays in force unless you edit or forget it");
   return lines.join("\n");
 }
 
-/** Holds `pair.older` as contested, with an audit row naming `pair.newer`. The write is skipped when the older fact is no longer plain `active` or no longer unkeyed, so a stale pair never overwrites a status another writer just set. Returns whether it applied. */
+/** Matches the newer fact's id in the detail `holdNarrowed` writes; the two live side by side so a reworded detail breaks the round-trip test, not a review listing. */
+const HOLD_NEWER_ID_PATTERN = /narrowed by newer fact (\S+) \(/u;
+
+/** The id of the newer fact behind a narrowing hold on `factId`, read from its latest `narrowing_contested` audit row, or null when there is none. */
+export function narrowingHoldNewerId(db: Database.Database, factId: string): string | null {
+  const rows = listAuditLogForFact(db, factId).filter((row) => row.event === NARROWING_EVENT);
+  const latest = rows[rows.length - 1];
+  return latest === undefined ? null : (HOLD_NEWER_ID_PATTERN.exec(latest.detail ?? "")?.[1] ?? null);
+}
+
+/** Holds `pair.older` as contested, with an audit row naming `pair.newer`. Only a `hold` tier pair is written; a `report` pair is refused here too, so no caller can hold one by passing it in. The write is skipped when the older fact is no longer plain `active` or no longer unkeyed, so a stale pair never overwrites a status another writer just set. Returns whether it applied. */
 export function holdNarrowed(db: Database.Database, pair: NarrowingPair): boolean {
+  if (pair.tier !== "hold") {
+    return false;
+  }
   const current = getFactById(db, pair.older.id);
   if (current === undefined || current.status !== "active" || !isUnkeyedPreference(current)) {
     return false;

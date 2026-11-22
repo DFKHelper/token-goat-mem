@@ -19,7 +19,7 @@ import {
   type CaptureExplicitInput,
   type CaptureSuggestedInput,
 } from "./capture.js";
-import { detectContradictions } from "./contradiction.js";
+import { detectContradictions, isNarrowingHold } from "./contradiction.js";
 import { ageInDays, daysAgoIso } from "./timeUtils.js";
 import { registerBackupCommands } from "./backupCommands.js";
 import { registerDoctorCommand } from "./doctor.js";
@@ -66,7 +66,7 @@ import {
   DREAM_URL_ENV,
   readDreamConfig,
 } from "./dream.js";
-import { findNarrowingPairs, formatNarrowingPairs } from "./narrowing.js";
+import { findNarrowingPairs, formatNarrowingPairs, narrowingHoldNewerId } from "./narrowing.js";
 import {
   DEFAULT_DUPLICATE_THRESHOLD,
   DEFAULT_STALE_AGE_DAYS,
@@ -985,6 +985,10 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
       return `    mem pin ${fact.id}  (to re-confirm) or mem forget ${fact.id}  (to drop)`;
     },
     unanchored: (fact) => formatUnanchoredSuggestionLine(fact, root),
+    contested: (fact) => {
+      const newerId = isNarrowingHold(fact) ? narrowingHoldNewerId(db, fact.id) : null;
+      return newerId === null ? null : `    held because newer preference ${newerId} reverses it; mem review --promote ${fact.id} keeps it, --reject ${fact.id} drops it`;
+    },
   };
   const sections = shown
     .map((name) => formatSection(REVIEW_SECTION_TITLES[name], buckets[name], detailFor[name]))
