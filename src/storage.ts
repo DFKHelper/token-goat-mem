@@ -3,11 +3,12 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { AnchorCacheStore, AnchorVerdict } from "./anchors.js";
-import { openDb, resolveDbPath, type OpenDbOptions } from "./db.js";
+import { insertAuditLog, openDb, resolveDbPath, type OpenDbOptions } from "./db.js";
 import { getEpoch, writeEpoch } from "./epoch.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import { extractFacets, normalizeTermKey, type FactFacets } from "./facets.js";
 import { hashFactText, normalizeFactText } from "./factText.js";
+import { holdReasonFor, INJECTION_HOLD_EVENT } from "./injectionScreen.js";
 import { normalizePath } from "./pathUtils.js";
 import { runMigrations } from "./migrations.js";
 import type { Fact, FactFilter, FactLink, FactUpdate, NewFact, NewSource, Source, FactStatus } from "./types.js";
@@ -411,6 +412,22 @@ export function insertFact(db: Db, fact: NewFact): Fact {
     throw new Error(`storage: insertFact failed to read back fact ${id}`);
   }
   return rowToFact(row);
+}
+
+/** `insertFact` behind the prompt-injection screen (src/injectionScreen.ts): the one write every capture path uses (`capture.ts`'s `writeFact`, which `mem remember`, `mem suggest`, `mem scan-session` and `mem import --from-md` all reach, and `exportImport.ts`). A non-user fact that is injection-shaped, or an imperative preference, requested `active` or `pinned` is stored `pending` instead and gets an audit row `mem review` shows; a user-source fact is stored exactly as asked. The raw `insertFact` stays the storage primitive for seeding and tests, and `tests/injectionScreen.test.ts` pins that no other `src/` file calls it. */
+export function insertScreenedFact(db: Db, fact: NewFact): Fact {
+  const hold = holdReasonFor(fact);
+  const requested = fact.status ?? "active";
+  const heldBack = hold !== null && (requested === "active" || requested === "pinned");
+  const tx = db.transaction((): Fact => {
+    const stored = insertFact(db, heldBack ? { ...fact, status: "pending" } : fact);
+    if (hold !== null && (heldBack || hold.injectionShaped)) {
+      // The reason names the shapes, never the matched text.
+      insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${heldBack ? `held pending instead of ${requested}` : `stored ${stored.status}`}: ${hold.reason}` });
+    }
+    return stored;
+  });
+  return tx.immediate();
 }
 
 /** Every stored fact whose text normalizes the same as `text` -- a single-text-lookup: "does a fact with this normalized text already exist?", asked once per candidate rather than indexing the whole store, for a caller that only ever looks up a handful of candidates against one that may hold many more facts than that. Feeds `mem scan-session`'s cross-scan idempotency guard: the Stop hook fires at the end of every assistant turn, so the same sentence is re-extracted for the rest of the session, and matching on text rather than a session marker is what keeps a *rejected* candidate rejected -- a rejected fact is still in the store as `superseded`, so re-filing it would resurrect a decision the user already made. Narrows via `idx_facts_text_hash` first, then re-checks `normalizeFactText` equality in JS on the (small) candidate set -- a `text_hash` collision must never be treated as a text match on its own, and SQL `LOWER()` folds ASCII only, so a clause built on it can miss a stored row outright when the two sides disagree on the case of a non-ASCII letter ("Émacs" stored, "émacs" queried). */

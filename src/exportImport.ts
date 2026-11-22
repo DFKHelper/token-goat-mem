@@ -11,7 +11,7 @@ import type { ImportCandidate, ImportOutcome, ImportResult } from "./import.js";
 import { readFileWithErrorMapping, statFileWithErrorMapping } from "./fileUtils.js";
 import { identityMatches, normalizeProjectIdentity } from "./projectIdentity.js";
 import { MS_PER_DAY, parseStrictIsoTimestamp } from "./timeUtils.js";
-import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
+import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
 import { FACT_KINDS, FACT_SCOPES, FACT_STATUSES } from "./types.js";
 import type { Fact, FactKind, FactScope, FactSourceType, FactStatus, NewFact } from "./types.js";
 
@@ -558,7 +558,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
         });
         continue;
       }
-      const fact = insertFact(db, newFact);
+      const fact = insertScreenedFact(db, newFact);
       if (fact.embedding !== null) {
         insertedAnyEmbedding = true;
       }

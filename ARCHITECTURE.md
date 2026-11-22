@@ -208,6 +208,7 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/captureContext.ts` | Support | Where a fact was captured: the host that ran the capture, the model behind it, and the project it was captured in | CaptureContext, CLAUDE_CODE_HOST, detectCaptureHost, captureProjectFor, resolveCaptureContext |
 | `src/factText.ts` | Support | The normalized-text key `storage.ts` and `migrations.ts` both need for fact deduplication | normalizeFactText, hashFactText |
 | `src/fileUtils.ts` | Support | Shared filesystem error handling for imports | MEM_HOME_MODE, MEM_DB_MODE, restrictPermissions, formatBytes, readFileWithErrorMapping |
+| `src/injectionScreen.ts` | Support | Prompt-injection screen for facts that did not come from the user | InjectionShape, INJECTION_SHAPES, ScreenableText, InjectionVerdict, screenForInjection |
 | `src/pathUtils.ts` | Support | Case-folds a path for comparison on filesystems that ignore case | normalizePath, isInsideOrEqual |
 | `src/processAlive.ts` | Support | Whether a process with `pid` exists: signal 0 delivers nothing and fails with ESRCH for a pid no process holds, while EP | processIsAlive |
 | `src/projectIdentity.ts` | Support | Repository-relative identity for a project root, so a project-scoped fact survives the path it was captured at | PROJECT_IDENTITY_ENV, clearProjectIdentityCache, normalizeRemoteUrl, resolveProjectIdentity, normalizeProjectIdentity |

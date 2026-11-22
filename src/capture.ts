@@ -16,7 +16,7 @@ import {
   findReaffirmableFact,
   findReaffirmablePendingFacts,
   incrementSightings,
-  insertFact as storageInsertFact,
+  insertScreenedFact as storageInsertFact,
   insertSource,
   listSourcesForFact,
   normalizeFactText,

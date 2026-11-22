@@ -27,6 +27,7 @@ import { registerBackupCommands } from "./backupCommands.js";
 import { registerDoctorCommand } from "./doctor.js";
 import { createProbeBudget, wiringHomeFromEnv } from "./doctorWiring.js";
 import { registerHookCommand } from "./hookCommand.js";
+import { INJECTION_HOLD_EVENT } from "./injectionScreen.js";
 import { appendHookOutcome } from "./hookOutcomes.js";
 import { registerReflectCommand } from "./reflect.js";
 import { findRelatedFacts, type RelatedFact } from "./related.js";
@@ -729,6 +730,12 @@ function formatPendingSourceLine(db: Database.Database, fact: Fact): string | nu
   return newest === undefined ? null : `    source: [${newest.storedAt}] ${newest.excerpt}`;
 }
 
+/** A line telling the reviewer why a pending fact came from a screened non-user source (src/injectionScreen.ts), or `null` when no hold was recorded. The audit detail names the shapes, never the matched text. */
+function formatPendingInjectionLine(db: Database.Database, fact: Fact): string | null {
+  const held = listAuditLogForFact(db, fact.id).find((row) => row.event === INJECTION_HOLD_EVENT);
+  return held === undefined ? null : `    screened: ${held.detail}`;
+}
+
 /** `null` for the common case (`sightings` is 0: never restated, or predates the column, which reads identically -- see `Fact.sightings`'s doc comment). A fact worth showing here is one a human reviewing the queue should weigh more heavily for having been said more than once; the count is display only, same non-gating contract as `formatPendingSourceLine` and `formatPendingContradictionLine` beside it. */
 function formatPendingSightingsLine(fact: Fact): string | null {
   const sightings = fact.sightings ?? 0;
@@ -1005,6 +1012,7 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
       const lines = [
         verdict === "unverified" ? `    freshness: ${formatVerdict(verdict, reasonOut.reason)}` : null,
         formatPendingSightingsLine(fact),
+        formatPendingInjectionLine(db, fact),
         formatPendingSourceLine(db, fact),
         formatPendingContradictionLine(db, fact, root),
       ].filter((line): line is string => line !== null);
