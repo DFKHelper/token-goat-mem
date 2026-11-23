@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { processIsAlive } from "./processAlive.js";
 import { isSafeProbeToken, PROBE_REFUSED_ERROR_CODE, probeSkipKey, spawnProbe, type ProbeSpawnResult } from "./probeSpawn.js";
-import { BYTE_ORDER_MARK } from "./storedValues.js";
+import { BYTE_ORDER_MARK } from "./hiddenCodePoints.js";
 import { applyEdits, findNodeAtLocation, modify, parse as parseJsonc, parseTree, type JSONPath, type ModificationOptions, type Node } from "jsonc-parser";
 
 // ─────────────────────────────────────────────────────────────────────────── Public types ───────────────────────────────────────────────────────────────────────────

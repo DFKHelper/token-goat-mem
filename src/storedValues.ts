@@ -1,5 +1,6 @@
 /** Checks and display rules for the free-text values a fact row stores beside its text (`held_by`, `codified_by`, `captured_*`), shared by `mem import --from-json`, the CLI flags that set them and the terminal views that print them. A stored value is printed back into `mem show` and `mem review`, and a JSON import is the one path where it arrives from a file nobody at this keyboard wrote, so each is checked at that boundary. */
 
+import { HIDDEN_CODE_POINT_RANGES, HIDDEN_CODE_POINTS } from "./hiddenCodePoints.js";
 import { TOOL_NAMES } from "./wiring.js";
 
 /** Longest `--codified-by` reference accepted: a path or a rule name, never prose. */
@@ -50,33 +51,6 @@ export function checkPlainText(raw: string, max: number): Checked<string> {
     ? { ok: true, value: raw }
     : { ok: false, reason: `a single-line value of at most ${max} characters with no control characters` };
 }
-
-/** The one hidden-code-point set; the terminal and JSON escapers and the injection screen all read it. */
-// DEL and C1, U+061C, zero-width and bidi marks, separators, invisible operators, BOM and the tag block.
-export const HIDDEN_CODE_POINT_RANGES: readonly (readonly [number, number])[] = [
-  [0x7f, 0x9f],
-  [0x61c, 0x61c],
-  [0x200b, 0x200f],
-  [0x2028, 0x202e],
-  [0x2060, 0x2064],
-  [0x2066, 0x2069],
-  [0xfeff, 0xfeff],
-  [0xe0000, 0xe007f],
-];
-
-/** Zero-width space: `factTextToMarkdownBullet` in cli.ts writes it between backticks and tildes so a fence run cannot open a fence. */
-export const ZERO_WIDTH_SPACE = String.fromCodePoint(0x200b);
-
-/** Soft hyphen, which the injection screen also drops. Kept out of the range list: lower code points have other callers. */
-export const SOFT_HYPHEN_CODE_POINT = 0xad;
-
-/** Byte order mark, which a Windows-written JSON file may start with; the JSONC reader in wiring.ts strips it before parsing. */
-export const BYTE_ORDER_MARK = String.fromCodePoint(0xfeff);
-
-/** Every code point in HIDDEN_CODE_POINT_RANGES, expanded. */
-export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set(
-  HIDDEN_CODE_POINT_RANGES.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i))
-);
 
 /** Backslash, built from its code point so no escape sequence has to be written in this file. */
 const BACKSLASH = String.fromCharCode(92);

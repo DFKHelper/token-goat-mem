@@ -9,7 +9,8 @@ import { captureSuggested } from "../src/capture.js";
 import { formatJson, formatJsonOrNull, writeOutput } from "../src/cliRuntime.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
 import { holdReasonFor, INJECTION_HOLD_EVENT } from "../src/injectionScreen.js";
-import { escapeForTerminal, HIDDEN_CODE_POINT_RANGES, HIDDEN_CODE_POINTS } from "../src/storedValues.js";
+import { HIDDEN_CODE_POINT_RANGES, HIDDEN_CODE_POINTS } from "../src/hiddenCodePoints.js";
+import { escapeForTerminal } from "../src/storedValues.js";
 import { getFactById, openStorage, updateFact } from "../src/storage.js";
 import { extractRememberedId, runCli } from "./support/cli.js";
 
@@ -47,6 +48,15 @@ function statusOf(factId: string): string | undefined {
   }
 }
 
+function statusChangedAtOf(factId: string): string | null | undefined {
+  const db = openStorage(resolveDbPath());
+  try {
+    return getFactById(db, factId)?.status_changed_at;
+  } finally {
+    db.close();
+  }
+}
+
 /** Rewrites every edit row of a fact to the pre-fixI shape: a prior value with no recorded status. HAND-DERIVED from the pre-fixI prior_json layout (the text field only). */
 function dropRecordedStatus(factId: string): void {
   const db = openStorage(resolveDbPath());
@@ -71,11 +81,11 @@ function isHiddenInRange(value: number): boolean {
   return value >= 0x100 && HIDDEN_CODE_POINT_RANGES.some(([from, to]) => value >= from && value <= to);
 }
 
-/** Code point literals above U+00FF that fall in a shared hidden range, in every form, found in every src file other than storedValues.ts and read from disk. Lower values (ASCII DEL, C1, soft hyphen) have other callers, so they are not copies of the set. */
+/** Code point literals above U+00FF that fall in a shared hidden range, in every form, found in every src file other than hiddenCodePoints.ts and read from disk. Lower values (ASCII DEL, C1, soft hyphen) have other callers, so they are not copies of the set. */
 function hiddenCodePointLiteralsOutsideSharedSet(dir: string = SRC_DIR): string[] {
   const hits: string[] = [];
   for (const name of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
-    if (!name.endsWith(".ts") || name === "storedValues.ts") {
+    if (!name.endsWith(".ts") || name === "hiddenCodePoints.ts") {
       continue;
     }
     const source = readFileSync(join(dir, name), "utf8");
@@ -259,6 +269,19 @@ describe("undo of an edit row with no recorded status", () => {
     expect(undone.stderr).toContain("status was not recorded");
   });
 
+  it("leaves status_changed_at unchanged when undo restores text only", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["review", "--promote", fact.id]);
+    await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    dropRecordedStatus(fact.id);
+    const before = statusChangedAtOf(fact.id);
+    expect(before).toEqual(expect.any(String));
+    await runCli(["edit", fact.id, "--undo"]);
+    expect(statusChangedAtOf(fact.id)).toBe(before);
+  });
+
   it("prints nothing on stderr when the edit recorded its status", async () => {
     const db = openStorage(resolveDbPath());
     const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
@@ -351,8 +374,11 @@ describe("undo of a non-status edit on a pending fact", () => {
     const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
     db.close();
     await runCli(["edit", fact.id, "--why", "Matches the lockfile"]);
+    const before = statusChangedAtOf(fact.id);
+    expect(before).toEqual(expect.any(String));
     const undone = await runCli(["edit", fact.id, "--undo"]);
     expect(undone.stderr).not.toContain("status was not recorded");
+    expect(statusChangedAtOf(fact.id)).toBe(before);
   });
 
   it("still warns for a legacy edit row with no marker", async () => {

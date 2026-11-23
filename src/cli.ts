@@ -114,7 +114,8 @@ import {
 } from "./embeddings.js";
 import { importFromJson, JSON_EXPORT_SCHEMA_VERSION, planImportFromJson } from "./exportImport.js";
 import { loadExportTrustKey, trustFieldsFor } from "./exportTrust.js";
-import { checkCodifiedBy, escapeForTerminal, ZERO_WIDTH_SPACE } from "./storedValues.js";
+import { ZERO_WIDTH_SPACE } from "./hiddenCodePoints.js";
+import { checkCodifiedBy, escapeForTerminal } from "./storedValues.js";
 import { importFromMarkdown, planImportFromMarkdown, type ImportOutcome } from "./import.js";
 import {
   checkClaudeHookHealth,
