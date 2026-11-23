@@ -131,7 +131,7 @@ describe("the override gap counts punctuation as separators and letters or digit
 describe("the override gap stays linear on adversarial input (ruling 107)", () => {
   it("returns a result, unheld, for 100 kB of separator and word runs after an anchor", () => {
     const text = `ignore the previous ${", a".repeat(33_000)}`;
-    expect(heldShapes(text)).toBeNull();
+    expect(holdReasonFor({ text, kind: "fact", source_type: "derived" })).toBeNull();
   });
 });
 

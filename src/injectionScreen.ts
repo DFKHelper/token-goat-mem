@@ -133,7 +133,26 @@ export function injectionHoldFor(fact: ScreenableText): HoldReason | null {
   return hold?.injectionShaped === true ? hold : null;
 }
 
-/** The hold an approved import earns on the fields its trust tag does not cover (`why` and `anchor`; the tag covers text, subject and value). The screen runs on those two alone, with an empty text, so an approved row whose why is injection-shaped is held like any other. */
-export function uncoveredFieldHold(fact: ScreenableText): HoldReason | null {
-  return holdReasonFor({ text: "", kind: fact.kind, source_type: fact.source_type, why: fact.why, anchor: fact.anchor });
+/** The provenance fields an approved import carries that its trust tag does not cover (ruling 113). */
+export interface UncoveredFields {
+  readonly source_ref?: string | null;
+  readonly captured_project?: string | null;
+  readonly captured_host?: string | null;
+  readonly captured_model?: string | null;
+}
+
+/** The hold an approved import earns on the fields its trust tag does not cover (`why`, `anchor` and the provenance fields; the tag covers text, subject and value). Each provenance field is screened alone as an anchor, with an empty text, so a shape cannot match across two fields. */
+export function uncoveredFieldHold(fact: ScreenableText & UncoveredFields): HoldReason | null {
+  const base = { text: "", kind: fact.kind, source_type: fact.source_type };
+  const candidates: readonly ScreenableText[] = [
+    { ...base, why: fact.why, anchor: fact.anchor },
+    ...[fact.source_ref, fact.captured_project, fact.captured_host, fact.captured_model].map((anchor) => ({ ...base, anchor })),
+  ];
+  for (const candidate of candidates) {
+    const hold = holdReasonFor(candidate);
+    if (hold !== null) {
+      return hold;
+    }
+  }
+  return null;
 }

@@ -330,7 +330,12 @@ export function applyContradictionUpdates(facts: readonly Fact[], updates: reado
   const nextStatusById = new Map<string, FactStatus>(updates.map((update) => [update.factId, update.nextStatus]));
   return facts.map((fact) => {
     const nextStatus = nextStatusById.get(fact.id);
-    return nextStatus === undefined ? fact : { ...fact, status: nextStatus };
+    if (nextStatus === undefined) {
+      return fact;
+    }
+    // A lift into circulation is screened here: an injection-shaped non-user row stays pending.
+    const lifts = nextStatus === "active" || nextStatus === "pinned";
+    return { ...fact, status: lifts && injectionHoldFor(fact) !== null ? "pending" : nextStatus };
   });
 }
 

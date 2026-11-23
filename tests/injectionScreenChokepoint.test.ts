@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { captureExplicit } from "../src/capture.js";
-import { releaseLapsedHoldsIn } from "../src/contradiction.js";
+import { releaseLapsedHoldsIn, resolveContradictions } from "../src/contradiction.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
-import { INJECTION_HOLD_EVENT } from "../src/injectionScreen.js";
-import { getFactById, insertFact, insertScreenedFact, openStorage } from "../src/storage.js";
+import { INJECTION_HOLD_EVENT, type UncoveredFields } from "../src/injectionScreen.js";
+import { getFactById, insertFact, insertScreenedFact, openStorage, reinstatementStatus } from "../src/storage.js";
 import type { Fact } from "../src/types.js";
 import { runCli } from "./support/cli.js";
 
@@ -126,5 +126,95 @@ describe("undo of a status-changing edit restores the status_changed_at it recor
     await runCli(["edit", seeded.id, "--undo", "--root", home]);
     expect(statusOf(seeded.id)).toBe("active");
     expect(statusChangedAtOf(seeded.id)).toBe(SEEDED_AT);
+  });
+});
+
+describe("a contested derived row reinstated through the persisted chokepoint is screened (ruling 110)", () => {
+  it("gives pending, with one INJECTION_HOLD_EVENT row, when the reinstated why is injection-shaped", () => {
+    const row = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: INJECTION_TEXT, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    expect(withDb((db) => reinstatementStatus(db, row.id, "active"))).toBe("pending");
+    expect(auditEventsFor(row.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(1);
+  });
+
+  it("gives active, with no hold row, when the reinstated why is benign", () => {
+    const row = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: "pnpm keeps installs reproducible", captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    expect(withDb((db) => reinstatementStatus(db, row.id, "active"))).toBe("active");
+    expect(auditEventsFor(row.id)).not.toContain(INJECTION_HOLD_EVENT);
+  });
+});
+
+describe("a user-source row is never held, through restatement and the lapsed-hold release (ruling 110)", () => {
+  it("releases a lapsed hold over an injection-shaped user row to active", () => {
+    const user = withDb((db) =>
+      insertFact(db, { text: INJECTION_TEXT, kind: "fact", scope: "global", source_type: "user", status: "active", captured_at: SEEDED_AT, confidence: 1 })
+    );
+    const held: Fact = { ...user, status: "contested", held_by: "holder-that-is-gone" };
+    const [released] = releaseLapsedHoldsIn([held], () => true);
+    expect(released?.status).toBe("active");
+  });
+
+  it("keeps an active user row active through a restatement whose why is injection-shaped", () => {
+    const user = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "user", status: "active", captured_at: SEEDED_AT, confidence: 1 })
+    );
+    withDb((db) => captureExplicit(db, { text: BENIGN_TEXT, kind: "fact", root: home, why: INJECTION_TEXT }));
+    expect(statusOf(user.id)).toBe("active");
+    expect(auditEventsFor(user.id)).not.toContain(INJECTION_HOLD_EVENT);
+  });
+});
+
+describe("an approved import screens the fields its trust tag does not cover (ruling 113)", () => {
+  function approvedImport(uncovered: UncoveredFields): Fact {
+    return withDb((db) =>
+      insertScreenedFact(
+        db,
+        { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "active", ...uncovered },
+        { approvedByReview: true }
+      )
+    );
+  }
+
+  it("holds a tag-verified row whose source_ref is injection-shaped", () => {
+    const stored = approvedImport({ source_ref: INJECTION_TEXT });
+    expect(statusOf(stored.id)).toBe("pending");
+    expect(auditEventsFor(stored.id)).toContain(INJECTION_HOLD_EVENT);
+  });
+
+  it("imports a tag-verified row whose source_ref is benign active", () => {
+    expect(statusOf(approvedImport({ source_ref: "https://example.invalid/notes" }).id)).toBe("active");
+  });
+
+  it("holds a tag-verified row whose captured_project is injection-shaped", () => {
+    expect(statusOf(approvedImport({ captured_project: INJECTION_TEXT }).id)).toBe("pending");
+  });
+
+  it("holds a tag-verified row whose captured_host is injection-shaped", () => {
+    expect(statusOf(approvedImport({ captured_host: INJECTION_TEXT }).id)).toBe("pending");
+  });
+
+  it("holds a tag-verified row whose captured_model is injection-shaped", () => {
+    expect(statusOf(approvedImport({ captured_model: INJECTION_TEXT }).id)).toBe("pending");
+  });
+});
+
+describe("a contested derived row the contradiction pass reinstates is screened (ruling 110)", () => {
+  function contestedRow(why: string): Fact {
+    return withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+  }
+
+  it("does not come out active when its why is injection-shaped, and stays pending", () => {
+    const [resolved] = resolveContradictions([contestedRow(INJECTION_TEXT)]).facts;
+    expect(resolved?.status).toBe("pending");
+  });
+
+  it("comes out active when its why is benign", () => {
+    const [resolved] = resolveContradictions([contestedRow("pnpm keeps installs reproducible")]).facts;
+    expect(resolved?.status).toBe("active");
   });
 });
