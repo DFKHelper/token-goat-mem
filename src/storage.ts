@@ -460,6 +460,16 @@ export function isHeldByScreen(db: Db, factId: string, options: { readonly injec
   return held;
 }
 
+/** Records the read-time hold a recall applied to `fact` (ruling 118): one `capture_held_injection` row, unless the fact already carries an unreleased hold, so a repeat recall writes none. Writes the audit row only; the stored status is never changed. Returns whether a row was written. */
+export function recordReadTimeHold(db: Db, fact: Fact): boolean {
+  if (isHeldByScreen(db, fact.id)) {
+    return false;
+  }
+  const hold = injectionHoldFor(fact);
+  insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: fact.id, detail: `held at read time while contested: ${hold?.reason ?? "unknown"}` });
+  return true;
+}
+
 /** Whether a person promoted `factId` in `mem review` and nothing has held it since: the newest of its `capture_held_injection` and `review_promote` rows is the promote. What `mem export` records as `approved_by`. */
 export function isApprovedByReview(db: Db, factId: string): boolean {
   const rows = db

@@ -339,13 +339,22 @@ export function applyContradictionUpdates(facts: readonly Fact[], updates: reado
   });
 }
 
-/** Runs contradiction detection and applies the resulting updates in one step, returning the fully-resolved fact list alongside the contradiction groups that were found. Convenience wrapper around `detectContradictions` + `applyContradictionUpdates`. */
+/** Runs contradiction detection and applies the resulting updates in one step, returning the fully-resolved fact list, the contradiction groups that were found, and `readTimeHolds`: the ids of the lifts the read-time screen turned into `pending`. Convenience wrapper around `detectContradictions` + `applyContradictionUpdates`. */
 export function resolveContradictions(facts: readonly Fact[]): {
   readonly facts: readonly Fact[];
   readonly groups: readonly ContradictionGroup[];
+  readonly readTimeHolds: readonly string[];
 } {
   const { groups, updates } = detectContradictions(facts);
-  return { facts: applyContradictionUpdates(facts, updates), groups };
+  const applied = applyContradictionUpdates(facts, updates);
+  const nextStatusById = new Map<string, FactStatus>(updates.map((update) => [update.factId, update.nextStatus]));
+  // Only the screen turns a lift into `pending`, so a lift that came out pending is a read-time hold.
+  const readTimeHolds = facts.flatMap((fact, index) => {
+    const nextStatus = nextStatusById.get(fact.id);
+    const lifts = nextStatus === "active" || nextStatus === "pinned";
+    return lifts && applied[index]?.status === "pending" ? [fact.id] : [];
+  });
+  return { facts: applied, groups, readTimeHolds };
 }
 
 /** The ground-truth read path (P1/P8). Returns only facts eligible to be surfaced as trusted, current knowledge: `active` and `pinned`. Excludes `pending` (never auto-promoted, S9), `superseded` (lost a contradiction), and — critically — `contested` (ambiguous contradiction, withheld until a human resolves it via `mem review`, P4). Callers building "current truth" views (e.g. the persona/preferences read-model, `--hint-format`) must go through this function rather than filtering `facts` themselves, so a contested subject can never leak into ground truth. */

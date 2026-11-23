@@ -6,10 +6,11 @@ import { join } from "node:path";
 
 import { captureExplicit } from "../src/capture.js";
 import { releaseLapsedHoldsIn, resolveContradictions } from "../src/contradiction.js";
+import { retrieve } from "../src/retrieval.js";
 import { reconcileContradictions } from "../src/reviewActions.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
 import { INJECTION_HOLD_EVENT, type UncoveredFields } from "../src/injectionScreen.js";
-import { getFactById, insertFact, insertScreenedFact, openStorage, reinstatementStatus } from "../src/storage.js";
+import { getFactById, insertFact, insertScreenedFact, openStorage, recordReadTimeHold, reinstatementStatus } from "../src/storage.js";
 import type { Fact } from "../src/types.js";
 import { runCli } from "./support/cli.js";
 
@@ -271,5 +272,54 @@ describe("source_ref is screened on every derived capture, not only an approved 
       insertScreenedFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "user", status: "active", source_ref: INJECTION_TEXT })
     );
     expect(statusOf(stored.id)).toBe("active");
+  });
+});
+
+describe("a contested row whose source_ref is injection-shaped is not reinstated active (ruling 114)", () => {
+  function contestedWithRef(sourceRef: string): Fact {
+    return withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", source_ref: sourceRef, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+  }
+
+  it("stays pending through the reconcile chokepoint when source_ref is injection-shaped", () => {
+    const row = contestedWithRef(INJECTION_TEXT);
+    withDb((db) => reconcileContradictions(db, "epoch_contradiction"));
+    expect(statusOf(row.id)).toBe("pending");
+  });
+
+  it("comes out active through the reconcile chokepoint when source_ref is benign", () => {
+    const row = contestedWithRef("docs/notes.md:12");
+    withDb((db) => reconcileContradictions(db, "epoch_contradiction"));
+    expect(statusOf(row.id)).toBe("active");
+  });
+});
+
+describe("a read-time contested hold is reported for the recall that records it (ruling 118)", () => {
+  it("reports the contested row that the read-time pass holds, and leaves its status contested", async () => {
+    const contested = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: INJECTION_TEXT, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    const outcome = await retrieve([contested], { query: "", root: home });
+    expect(outcome.readTimeHolds).toEqual([contested.id]);
+    expect(statusOf(contested.id)).toBe("contested");
+  });
+
+  it("writes exactly one capture_held_injection row for the held fact, and a repeat recall writes none", async () => {
+    const contested = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: INJECTION_TEXT, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    const holdRows = (): number =>
+      withDb((db) => (db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE fact_id = ? AND event = ?").get(contested.id, INJECTION_HOLD_EVENT) as { n: number }).n);
+    expect(holdRows()).toBe(0);
+    const first = await retrieve([contested], { query: "", root: home });
+    const firstWritten = withDb((db) => (first.readTimeHolds.includes(contested.id) ? recordReadTimeHold(db, contested) : false));
+    expect(firstWritten).toBe(true);
+    expect(holdRows()).toBe(1);
+    const second = await retrieve([contested], { query: "", root: home });
+    const secondWritten = withDb((db) => (second.readTimeHolds.includes(contested.id) ? recordReadTimeHold(db, contested) : false));
+    expect(secondWritten).toBe(false);
+    expect(holdRows()).toBe(1);
+    expect(statusOf(contested.id)).toBe("contested");
   });
 });

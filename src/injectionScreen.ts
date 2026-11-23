@@ -46,6 +46,7 @@ export interface ScreenableText {
   readonly value?: string | null | undefined;
   readonly why?: string | null | undefined;
   readonly anchor?: string | null | undefined;
+  readonly source_ref?: string | null | undefined;
 }
 
 export interface InjectionVerdict {
@@ -89,7 +90,7 @@ function formatReadings(field: string): readonly string[] {
 
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */
 export function screenForInjection(fact: ScreenableText): InjectionVerdict {
-  const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor].filter((field): field is string => typeof field === "string" && field.length > 0);
+  const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor, fact.source_ref].filter((field): field is string => typeof field === "string" && field.length > 0);
   const found = new Set<string>();
   for (const field of fields) {
     const readings = [field, readable(field), ...formatReadings(field)];

@@ -183,6 +183,7 @@ import {
   markRecallUsed,
   persistAnchorVerdicts,
   prefetchAnchorCache,
+  recordReadTimeHold,
   replaceFactTerms,
   setEmbeddingMeta,
   setFactStatusChangedAt,
@@ -2195,14 +2196,10 @@ export function buildProgram(): Command {
           ...(hintStyle !== "terse" ? { includeDisplayCta: false } : {}),
           ...(embeddingPlan.backend !== null ? { embeddingBackend: embeddingPlan.backend } : {}),
         };
-        const { results, totalNonWithheld, shownNonWithheld, anchorBudgetHits } = await retrieve(facts, retrievalOptions);
+        const { results, totalNonWithheld, shownNonWithheld, anchorBudgetHits, readTimeHolds } = await retrieve(facts, retrievalOptions);
         // Printed before the results rather than after: it is a caveat on the ranking that produced them, and it has to appear on the empty listing below too -- silently ranking lexically while the user believes their configured endpoint is in play is the failure this guards.
         if (embeddingPlan.incomparable !== null) {
           process.stdout.write(`note: embedding search skipped -- ${embeddingPlan.incomparable}\n`);
-        }
-        if (results.length === 0) {
-          process.stdout.write("no matching facts\n");
-          return;
         }
         // --stable is a strictly-additive output-ordering override: same facts, same caps, just a deterministic id order instead of the default relevance/recency order.
         const ordered = options.stable === true ? [...results].sort((a, b) => compareFactIds(a.fact.id, b.fact.id)) : results;
@@ -2212,9 +2209,23 @@ export function buildProgram(): Command {
             markFactsSurfaced(db, ordered.map((result) => result.fact.id), new Date().toISOString());
             // Same connection, same fail-open contract: any anchor verdict `retrieve()` computed this call (a fresh evaluation, or a witness mismatch on a prefetched row) is flushed here rather than opening a second connection for it.
             persistAnchorVerdicts(db, anchorCacheStore.buffer);
+            // Audits read-time holds on this connection (ruling 119), reported apart from surfacing failures.
+            try {
+              for (const fact of facts) {
+                if (readTimeHolds.includes(fact.id)) {
+                  recordReadTimeHold(db, fact);
+                }
+              }
+            } catch (error) {
+              err(`mem: could not record read-time hold -- ${extractErrorMessage(error)}`);
+            }
           });
         } catch (error) {
           err(`mem: could not mark facts surfaced -- ${extractErrorMessage(error)}`);
+        }
+        if (results.length === 0) {
+          process.stdout.write("no matching facts\n");
+          return;
         }
         // A query is a *ranking* input, not a filter: BM25 orders the candidate set and never removes from it, so `results.length === 0` above cannot fire for a query that simply matched nothing -- only for one whose filters excluded everything. Without the line below, `mem recall xyzzy` on a three-fact store returns all three facts in an output byte-identical to `mem recall` with no query at all: the reader is shown unrelated facts with no cue that their query contributed nothing to the ordering. Every result scoring 0 is the exact signal, and it is the documented meaning of an empty query ("all candidates tie at score 0", src/retrieval.ts). It also covers the case of a term so common it appears in every fact -- zero discriminating power, so "did not narrow these results" is true there too, which is why the wording claims that rather than claiming the term is absent.
         if (query !== undefined && query !== "" && ordered.every((result) => result.score === 0)) {

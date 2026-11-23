@@ -18,6 +18,7 @@ import {
   openStorage,
   persistAnchorVerdicts,
   prefetchAnchorCache,
+  recordReadTimeHold,
   unpackEmbedding,
   type BufferedAnchorVerdict,
 } from "./storage.js";
@@ -376,7 +377,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   const anchorCacheStore = createBufferedAnchorCacheStore(anchorCacheSnapshot);
 
   const anchorTimeBudgetMs = anchorBudgetFor(budgetMs - (budgetNow() - start));
-  const { results, withheldCount, zeroSignal, embeddingDegraded, anchorBudgetHits } = await retrieve(scoped, {
+  const { results, withheldCount, zeroSignal, embeddingDegraded, anchorBudgetHits, readTimeHolds } = await retrieve(scoped, {
     query: options.query ?? "",
     root,
     poolIsInScope: true,
@@ -401,12 +402,13 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   });
 
   const recordEmission = (factIds: readonly string[], openOptions: OpenDbOptions = {}): void => {
+    const holds = scoped.filter((fact) => readTimeHolds.includes(fact.id));
     if (sessionId !== undefined) {
       // Logs to `recall_log` and stamps `facts.last_surfaced_at` together, in one transaction. `stable` is deliberately not consulted here: it is an output-ordering override, and a fact emitted under it was emitted -- suppressing the log would make `--delta` repeat facts the consumer already holds and make `mem used` report them as never surfaced.
-      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions, options.model);
+      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions, holds, options.model);
     } else {
       // No session id to log a `recall_log` row against: still stamp the durable mark so stale-supersede never treats an emitted fact as never-surfaced.
-      markSurfaced(options.dbPath ?? resolveDbPath(), factIds, now, anchorCacheStore.buffer, openOptions);
+      markSurfaced(options.dbPath ?? resolveDbPath(), factIds, now, anchorCacheStore.buffer, openOptions, holds);
     }
   };
 
@@ -490,9 +492,10 @@ function recordSurfaced(
   now: Date,
   anchorVerdicts: ReadonlyMap<string, BufferedAnchorVerdict>,
   openOptions: OpenDbOptions,
+  holds: readonly Fact[],
   model?: string
 ): void {
-  if (factIds.length === 0 && anchorVerdicts.size === 0) {
+  if (factIds.length === 0 && anchorVerdicts.size === 0 && holds.length === 0) {
     return;
   }
   try {
@@ -500,6 +503,9 @@ function recordSurfaced(
     try {
       insertRecallLog(db, sessionId, factIds, now.toISOString(), model ?? null);
       persistAnchorVerdicts(db, anchorVerdicts);
+      for (const fact of holds) {
+        recordReadTimeHold(db, fact);
+      }
     } finally {
       db.close();
     }
@@ -514,9 +520,10 @@ function markSurfaced(
   factIds: readonly string[],
   now: Date,
   anchorVerdicts: ReadonlyMap<string, BufferedAnchorVerdict>,
-  openOptions: OpenDbOptions
+  openOptions: OpenDbOptions,
+  holds: readonly Fact[]
 ): void {
-  if (factIds.length === 0 && anchorVerdicts.size === 0) {
+  if (factIds.length === 0 && anchorVerdicts.size === 0 && holds.length === 0) {
     return;
   }
   try {
@@ -524,6 +531,9 @@ function markSurfaced(
     try {
       markFactsSurfaced(db, factIds, now.toISOString());
       persistAnchorVerdicts(db, anchorVerdicts);
+      for (const fact of holds) {
+        recordReadTimeHold(db, fact);
+      }
     } finally {
       db.close();
     }

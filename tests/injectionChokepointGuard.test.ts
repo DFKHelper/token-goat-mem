@@ -24,8 +24,8 @@ const FACT_STATUSES: ReadonlySet<string> = new Set(["active", "pending", "supers
 /** Statuses that never put a fact back into circulation, so writing one is not a site. */
 const INERT_STATUSES: ReadonlySet<string> = new Set(["pending", "superseded", "contested"]);
 
-/** Fact columns the screen covers (ruling 110): text, subject and value under the tag, why and anchor under the uncovered hold. */
-const SCREENED_COLUMNS: ReadonlySet<string> = new Set(["text", "subject", "value", "why", "anchor"]);
+/** Fact columns the screen covers (rulings 110 and 114): text, subject and value under the tag, why, anchor and source_ref under the uncovered hold. `sourceRef` is the patch key for source_ref. */
+const SCREENED_COLUMNS: ReadonlySet<string> = new Set(["text", "subject", "value", "why", "anchor", "source_ref", "sourceRef"]);
 const SQL_COLUMNS = [...SCREENED_COLUMNS, "status"].join("|");
 /** The stand-in for a part of a SQL string the scan cannot read (a span or a non-literal operand). */
 const PLACEHOLDER = "\u0000";
@@ -43,19 +43,19 @@ const RAW_INSERT = "insertFact";
 
 /** Write sites the chokepoint check cannot see, keyed `file::function::kind`, with how many there are and why each is safe. A count that no longer matches fails the guard, so a new site in a listed function is still caught. */
 const ALLOW_LIST: readonly { readonly site: string; readonly count: number; readonly reason: string }[] = [
-  { site: "cli.ts::undoEdit::update-patch", count: 1, reason: "restore: mem edit --undo (a user act) writes through updateFact, which screens via editHoldFor (storage.ts:658)" },
-  { site: "cli.ts::buildProgram::status-call", count: 1, reason: "user-only: mem pin pins only a fact the cli.ts:2476-2482 gate already admitted as active or pinned" },
-  { site: "cli.ts::buildProgram::update-patch", count: 1, reason: "user-only: mem edit (a user act) writes through updateFact, which screens via editHoldFor (storage.ts:658)" },
-  { site: "probeSpawn.ts::parseHelperResult::object-status", count: 1, reason: "not a fact: the status is a probe helper's process exit code (probeSpawn.ts:111)" },
-  { site: "reviewActions.ts::setStatusWithAudit::status-call", count: 1, reason: "user acts: its src/cli.ts callers are mem forget (cli.ts:2457), mem pin (cli.ts:2484) and mem review (cli.ts:2715 promote, 2725 reject, 2731 undo); reconcileContradictions (reviewActions.ts:46) is automated, not a user act, and is covered by reinstatementStatus" },
-  { site: "reviewActions.ts::promotePending::status-call", count: 3, reason: "human review: mem review --promote (cli.ts:2715), an explicit user act on a pending or contested fact" },
+  { site: "cli.ts::undoEdit::update-patch", count: 1, reason: "restore: mem edit --undo (a user act) writes through updateFact, which screens via editHoldFor (storage.ts::updateFact)" },
+  { site: "cli.ts::buildProgram::status-call", count: 1, reason: "user-only: mem pin pins only a fact the gate in cli.ts::buildProgram already admitted as active or pinned" },
+  { site: "cli.ts::buildProgram::update-patch", count: 1, reason: "user-only: mem edit (a user act) writes through updateFact, which screens via editHoldFor (storage.ts::updateFact)" },
+  { site: "probeSpawn.ts::parseHelperResult::object-status", count: 1, reason: "not a fact: the status is a probe helper's process exit code (probeSpawn.ts::parseHelperResult)" },
+  { site: "reviewActions.ts::setStatusWithAudit::status-call", count: 1, reason: "user acts: its src/cli.ts callers are mem forget, mem pin and mem review (cli.ts::buildProgram); reconcileContradictions (reviewActions.ts::reconcileContradictions) is automated, not a user act, and is covered by reinstatementStatus" },
+  { site: "reviewActions.ts::promotePending::status-call", count: 3, reason: "human review: mem review --promote (cli.ts::buildProgram), an explicit user act on a pending or contested fact" },
   { site: "reviewActions.ts::promotePending::update-patch", count: 1, reason: "human review: the promotion key is written through updateFact, which screens subject and value via editHoldFor" },
   { site: "reviewActions.ts::undoReject::status-call", count: 1, reason: "restore: mem review --undo (a user act) returns a rejected fact to the status its review_reject audit row recorded, or to prior_status (then pending) for a row written before that marker" },
-  { site: "storage.ts::reaffirmFact::sql", count: 3, reason: "restatement: callers are capture.ts:1421 (after the injectionHoldFor check at 1412) and capture.ts:1451 (user source); the computed SET at storage.ts:259 writes only anchor, source_ref, why, source_type" },
-  { site: "storage.ts::buildFactFilterClause::sql", count: 1, reason: "read: a WHERE fragment for listFacts (storage.ts:598) and countFacts (storage.ts:614), both SELECTs; no write" },
-  { site: "storage.ts::insertFact::sql", count: 1, reason: "primitive: the only caller is insertScreenedFact (storage.ts:428), which runs screenOnInsert first" },
-  { site: "storage.ts::insertScreenedFact::insert", count: 1, reason: "screened: screenOnInsert (storage.ts:426) applies holdReasonFor or uncoveredFieldHold before this insert" },
-  { site: "storage.ts::setFactStatus::sql", count: 1, reason: "primitive: callers capture.ts:1414, 1455 (after the check at 1447), 1460, narrowing.ts:254, 295 and reviewActions.ts:22" },
+  { site: "storage.ts::reaffirmFact::sql", count: 4, reason: "restatement: callers are capture.ts::captureExplicit, which checks injectionHoldFor before a restatement (a user source skips it); the sets in storage.ts::reaffirmFact write only anchor, source_ref (screened since ruling 114), why and source_type" },
+  { site: "storage.ts::buildFactFilterClause::sql", count: 1, reason: "read: a WHERE fragment for storage.ts::listFacts and storage.ts::countFacts, both SELECTs; no write" },
+  { site: "storage.ts::insertFact::sql", count: 1, reason: "primitive: the only caller is storage.ts::insertScreenedFact, which runs screenOnInsert first" },
+  { site: "storage.ts::insertScreenedFact::insert", count: 1, reason: "screened: storage.ts::screenOnInsert applies holdReasonFor or uncoveredFieldHold before this insert" },
+  { site: "storage.ts::setFactStatus::sql", count: 1, reason: "primitive: callers capture.ts::captureExplicit (after its injectionHoldFor check), narrowing.ts::holdNarrowed, narrowing.ts::releaseLapsedHolds and reviewActions.ts::setStatusWithAudit" },
 ];
 
 type SiteKind = "status-call" | "update-patch" | "insert" | "object-status" | "sql";
@@ -66,6 +66,7 @@ interface Site {
   readonly fn: string;
   readonly kind: SiteKind;
   readonly owner: ts.Node;
+  readonly node: ts.Node;
 }
 
 /** Every TypeScript file under `dir`, at any depth. */
@@ -173,40 +174,139 @@ function writesScreenedSql(text: string): boolean {
   return (UPDATE_FACTS.test(text) && SET_COLUMN.test(text)) || FRAGMENT.test(text);
 }
 
-/** The nearest named function around `node`: a declaration, a method, a class field, or an arrow or function expression bound to a variable or object property. An unnamed closure (a transaction callback) is transparent. Reaching the file means no function. */
+/** The nearest function-like node around `node`, named or not: a declaration, a method, an accessor, or an arrow or function expression (a transaction callback or a call argument included). Its own decisions are the only ones that can control the write, so a closure cannot borrow a check from the function that holds it. Reaching the file means no function, and such a write is never covered. */
 function owningFunction(node: ts.Node): ts.Node {
   for (let current: ts.Node | undefined = node.parent; current !== undefined; current = current.parent) {
-    if (ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current) || ts.isPropertyDeclaration(current)) {
+    if (ts.isFunctionLike(current)) {
       return current;
-    }
-    if ((ts.isArrowFunction(current) || ts.isFunctionExpression(current)) && isNamingParent(current.parent)) {
-      return current.parent;
     }
   }
   return node.getSourceFile();
 }
 
-/** Whether a node names the function it holds: a variable, an object property, or a class field. */
-function isNamingParent(parent: ts.Node): boolean {
-  return ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent);
-}
-
-function nameOf(owner: ts.Node): string {
-  if (ts.isSourceFile(owner)) {
-    return "<module>";
+/** The name a declaration carries when it is an identifier or a string literal, else undefined. */
+function declaredName(node: ts.Node): string | undefined {
+  if (!ts.isVariableDeclaration(node) && !ts.isPropertyAssignment(node) && !ts.isPropertyDeclaration(node) && !ts.isFunctionDeclaration(node) && !ts.isMethodDeclaration(node)) {
+    return undefined;
   }
-  const name = ts.isFunctionDeclaration(owner) || ts.isMethodDeclaration(owner) || ts.isVariableDeclaration(owner) || ts.isPropertyAssignment(owner) || ts.isPropertyDeclaration(owner) ? owner.name : undefined;
-  return name !== undefined && (ts.isIdentifier(name) || ts.isStringLiteral(name)) ? name.text : "<anonymous>";
+  const name = node.name;
+  return name !== undefined && (ts.isIdentifier(name) || ts.isStringLiteral(name)) ? name.text : undefined;
 }
 
-/** Whether a write site's function calls a chokepoint predicate whose result is used (a discarded result does not count). */
-function callsChokepoint(owner: ts.Node, aliases: ReadonlyMap<string, string>): boolean {
+/** The name a function-like node carries: its own, or the variable or property it is bound to. Unnamed closures carry none. */
+function functionName(fn: ts.SignatureDeclaration): string | undefined {
+  if (ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn)) {
+    return declaredName(fn);
+  }
+  return ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) ? declaredName(fn.parent) : undefined;
+}
+
+/** The name a write site is reported under: the nearest named function around its owner, so an unnamed closure keeps the name of the function that holds it and the allow-list keys stay put. */
+function nameOf(owner: ts.Node): string {
+  for (let current: ts.Node | undefined = owner; current !== undefined; current = current.parent) {
+    const name = ts.isFunctionLike(current) ? functionName(current) : undefined;
+    if (name !== undefined) {
+      return name;
+    }
+  }
+  return "<module>";
+}
+
+/** Whether a call is a chokepoint predicate, its callee resolved through `aliases`. */
+function isChokepointCall(node: ts.CallExpression, aliases: ReadonlyMap<string, string>): boolean {
+  return CHOKEPOINT_CALLS.has(resolveCallee(node, aliases) ?? "");
+}
+
+/** Whether a chokepoint call's result is thrown away: a bare statement, or a `void` operand. */
+function isDiscarded(call: ts.CallExpression): boolean {
+  let parent: ts.Node = call.parent;
+  while (ts.isParenthesizedExpression(parent)) {
+    parent = parent.parent;
+  }
+  return ts.isExpressionStatement(parent) || ts.isVoidExpression(parent);
+}
+
+/** Whether a node holds a decision: a name in `tainted`, or a chokepoint call whose result is used. */
+function mentionsDecision(node: ts.Node, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
+  if (ts.isIdentifier(node) && tainted.has(node.text)) {
+    return true;
+  }
+  if (ts.isCallExpression(node) && isChokepointCall(node, aliases) && !isDiscarded(node)) {
+    return true;
+  }
+  return ts.forEachChild(node, (child) => (mentionsDecision(child, tainted, aliases) ? true : undefined)) === true;
+}
+
+/** The names a function binds to a decision, transitively: `const hold = injectionHoldFor(f)`, then `const demote = hold !== null`. */
+function taintedNames(owner: ts.Node, aliases: ReadonlyMap<string, string>): ReadonlySet<string> {
+  const bindings: { name: string; initializer: ts.Expression }[] = [];
+  const collect = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+      bindings.push({ name: node.name.text, initializer: node.initializer });
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(owner);
+  const tainted = new Set<string>();
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const binding of bindings) {
+      if (!tainted.has(binding.name) && mentionsDecision(binding.initializer, tainted, aliases)) {
+        tainted.add(binding.name);
+        grew = true;
+      }
+    }
+  }
+  return tainted;
+}
+
+/** Whether a statement always leaves its block: a return, throw, break or continue, or a block ending in one. */
+function exits(stmt: ts.Statement): boolean {
+  if (ts.isBlock(stmt)) {
+    const last = stmt.statements[stmt.statements.length - 1];
+    return last !== undefined && exits(last);
+  }
+  return ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt) || ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt);
+}
+
+/** Whether an earlier statement in the same list is an `if` on a decision whose consequent leaves the block, so `child` runs only when the decision let it through. */
+function followsExitGuard(statements: readonly ts.Statement[], child: ts.Node, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
+  const index = statements.findIndex((stmt) => stmt === child);
+  return index > 0 && statements.slice(0, index).some((stmt) => ts.isIfStatement(stmt) && exits(stmt.thenStatement) && mentionsDecision(stmt.expression, tainted, aliases));
+}
+
+/** Whether a write is controlled by a decision in its function: it sits in a branch whose `if` or conditional tests one, follows an early exit guarded by one, or takes a value computed from one. A decision that only sits in the function (a discarded result, or an unrelated branch) controls nothing. */
+function isControlled(site: ts.Node, owner: ts.Node, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
+  let child: ts.Node = site;
+  while (child !== owner && child.parent !== undefined) {
+    const parent: ts.Node = child.parent;
+    if (ts.isIfStatement(parent) && (parent.thenStatement === child || parent.elseStatement === child) && mentionsDecision(parent.expression, tainted, aliases)) {
+      return true;
+    }
+    if (ts.isConditionalExpression(parent) && (parent.whenTrue === child || parent.whenFalse === child) && mentionsDecision(parent.condition, tainted, aliases)) {
+      return true;
+    }
+    if ((ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isSourceFile(parent)) && followsExitGuard(parent.statements, child, tainted, aliases)) {
+      return true;
+    }
+    child = parent;
+  }
+  return mentionsDecision(site, tainted, aliases);
+}
+
+/** Whether a function holds a decision at all: a chokepoint call whose result is used outside a variable initializer, or a test (of an `if` or a conditional) that reads a decision. The rule for the sites that are not status calls: their values pass through builders (`finalSets`, a row literal decided later) that the per-site rule cannot follow. */
+function ownerDecides(owner: ts.Node, aliases: ReadonlyMap<string, string>): boolean {
+  const tainted = taintedNames(owner, aliases);
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) {
       return;
     }
-    if (ts.isCallExpression(node) && CHOKEPOINT_CALLS.has(resolveCallee(node, aliases) ?? "") && screenResultUsed(node, owner)) {
+    if (ts.isCallExpression(node) && isChokepointCall(node, aliases) && !isDiscarded(node) && !ts.isVariableDeclaration(node.parent)) {
+      found = true;
+      return;
+    }
+    if ((ts.isIfStatement(node) && mentionsDecision(node.expression, tainted, aliases)) || (ts.isConditionalExpression(node) && mentionsDecision(node.condition, tainted, aliases))) {
       found = true;
       return;
     }
@@ -216,89 +316,46 @@ function callsChokepoint(owner: ts.Node, aliases: ReadonlyMap<string, string>): 
   return found;
 }
 
-/** Whether a chokepoint call's result is used: a bare or `void` statement discards it; a bound variable counts only when a decision in the same function reads it. The gap: the scan does not check which write that decision gates. */
-function screenResultUsed(call: ts.CallExpression, owner: ts.Node): boolean {
-  let parent: ts.Node = call.parent;
-  while (ts.isParenthesizedExpression(parent)) {
-    parent = parent.parent;
-  }
-  if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) {
+/** Whether a write site is covered. A status call must be controlled by a decision (the per-site rule); other sites are covered when their function decides at all. A write outside any function is never covered. */
+function isCovered(site: Site, aliases: ReadonlyMap<string, string>): boolean {
+  if (ts.isSourceFile(site.owner)) {
     return false;
   }
-  if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
-    return readsAsDecision(parent.name.text, owner);
+  if (site.kind === "status-call") {
+    return isControlled(site.node, site.owner, taintedNames(site.owner, aliases), aliases);
   }
-  return true;
+  return ownerDecides(decisionScope(site.owner), aliases);
 }
 
-/** Whether a name, or a local bound from it (transitively, `const demote = hold !== null`), is read in the test of an `if` or a conditional in `owner`. */
-function readsAsDecision(name: string, owner: ts.Node): boolean {
-  const bindings: { name: string; initializer: ts.Expression }[] = [];
-  const collect = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-      bindings.push({ name: node.name.text, initializer: node.initializer });
-    }
-    ts.forEachChild(node, collect);
-  };
-  collect(owner);
-  const tainted = new Set<string>([name]);
-  for (let grew = true; grew; ) {
-    grew = false;
-    for (const binding of bindings) {
-      if (!tainted.has(binding.name) && mentionsAny(binding.initializer, tainted)) {
-        tainted.add(binding.name);
-        grew = true;
-      }
+/** The function whose body holds the decision for a write in `owner`: an anonymous closure (a transaction callback) takes its decision from the named function around it. */
+function decisionScope(owner: ts.Node): ts.Node {
+  for (let current: ts.Node | undefined = owner; current !== undefined; current = current.parent) {
+    if (ts.isFunctionLike(current) && functionName(current) !== undefined) {
+      return current;
     }
   }
-  let decided = false;
-  const visit = (node: ts.Node): void => {
-    if (decided) {
-      return;
-    }
-    if (ts.isIdentifier(node) && tainted.has(node.text) && decidesAbove(node)) {
-      decided = true;
-      return;
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(owner);
-  return decided;
+  return owner;
 }
 
-/** Whether any identifier under `node` is one of `names`. */
-function mentionsAny(node: ts.Node, names: ReadonlySet<string>): boolean {
-  if (ts.isIdentifier(node) && names.has(node.text)) {
-    return true;
-  }
-  return ts.forEachChild(node, (child) => (mentionsAny(child, names) ? true : undefined)) === true;
-}
 
-/** Whether a node sits in the test of an `if` or a conditional, climbing only through expressions. */
-function decidesAbove(node: ts.Node): boolean {
-  for (let child: ts.Node = node; child.parent !== undefined; child = child.parent) {
-    const parent = child.parent;
-    if (ts.isIfStatement(parent)) {
-      return parent.expression === child;
-    }
-    if (ts.isConditionalExpression(parent)) {
-      return parent.condition === child;
-    }
-    if (ts.isExpressionStatement(parent) || ts.isVariableStatement(parent) || ts.isReturnStatement(parent) || ts.isBlock(parent)) {
-      return false;
-    }
-  }
-  return false;
-}
+
 
 /** Every write site in one parsed file, with each callee resolved through `aliases`. */
 function collectSites(sf: ts.SourceFile, file: string, aliases: ReadonlyMap<string, string>): Site[] {
   const sites: Site[] = [];
   const sqlParts = new Set<ts.Node>();
+  const consts = new Map<string, ts.Expression>();
+  const bindConsts = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+      consts.set(node.name.text, node.initializer);
+    }
+    ts.forEachChild(node, bindConsts);
+  };
+  bindConsts(sf);
   const add = (node: ts.Node, kind: SiteKind): void => {
     const owner = owningFunction(node);
     const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-    sites.push({ file, line, fn: nameOf(owner), kind, owner });
+    sites.push({ file, line, fn: nameOf(owner), kind, owner, node });
   };
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
@@ -321,7 +378,7 @@ function collectSites(sf: ts.SourceFile, file: string, aliases: ReadonlyMap<stri
       add(node, "object-status");
     }
     if (isSqlCandidate(node)) {
-      if (writesScreenedSql(joinedSql(node, sqlParts))) {
+      if (writesScreenedSql(joinedSql(node, sqlParts, consts))) {
         add(node, "sql");
       }
     } else if (ts.isStringLiteralLike(node) && !sqlParts.has(node) && writesScreenedSql(node.text)) {
@@ -333,10 +390,19 @@ function collectSites(sf: ts.SourceFile, file: string, aliases: ReadonlyMap<stri
   return sites;
 }
 
-/** Whether a node is the outermost `+` chain or template of a string: the unit a SQL write is judged on. */
+/** Whether a node is the outermost `+` chain, template or `[...].join(sep)` of a string: the unit a SQL write is judged on. */
 function isSqlCandidate(node: ts.Node): boolean {
   const plus = ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
-  return (plus || ts.isTemplateExpression(node)) && !isPlusOperand(node);
+  return (plus || ts.isTemplateExpression(node) || joinedArray(node) !== undefined) && !isPlusOperand(node);
+}
+
+/** The array literal a `[...].join(sep)` call joins, or undefined for any other node. */
+function joinedArray(node: ts.Node): ts.ArrayLiteralExpression | undefined {
+  if (!ts.isCallExpression(node)) {
+    return undefined;
+  }
+  const callee = node.expression;
+  return ts.isPropertyAccessExpression(callee) && callee.name.text === "join" && ts.isArrayLiteralExpression(callee.expression) ? callee.expression : undefined;
 }
 
 /** Whether a node is an operand of a `+` chain, so the chain's outermost node judges it. */
@@ -344,8 +410,11 @@ function isPlusOperand(node: ts.Node): boolean {
   return ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken;
 }
 
-/** The text of a `+` chain or template with each non-literal part shown as PLACEHOLDER. Every string literal it reads is recorded, so the scan does not judge it again alone. */
-function joinedSql(node: ts.Node, literals: Set<ts.Node>): string {
+/** Chains of const-to-const reads deeper than this are cut off as a PLACEHOLDER, so a self-referencing const cannot loop the scan. */
+const MAX_CONST_DEPTH = 16;
+
+/** The text of a `+` chain, template or `[...].join(sep)` with each non-literal part shown as PLACEHOLDER. An identifier bound in the file to a string is read through its initializer (`const head = "UPDATE facts "`). Every string literal it reads is recorded, so the scan does not judge it again alone. */
+function joinedSql(node: ts.Node, literals: Set<ts.Node>, consts: ReadonlyMap<string, ts.Expression>, depth = 0): string {
   if (ts.isStringLiteralLike(node)) {
     literals.add(node);
     return node.text;
@@ -358,7 +427,16 @@ function joinedSql(node: ts.Node, literals: Set<ts.Node>): string {
     }, node.head.text);
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    return joinedSql(node.left, literals) + joinedSql(node.right, literals);
+    return joinedSql(node.left, literals, consts, depth) + joinedSql(node.right, literals, consts, depth);
+  }
+  const array = joinedArray(node);
+  if (array !== undefined && ts.isCallExpression(node)) {
+    const separator = node.arguments.length === 0 ? "," : (stringValue(node.arguments[0]) ?? PLACEHOLDER);
+    return array.elements.map((element) => joinedSql(element, literals, consts, depth)).join(separator);
+  }
+  if (ts.isIdentifier(node) && depth < MAX_CONST_DEPTH) {
+    const bound = consts.get(node.text);
+    return bound === undefined ? PLACEHOLDER : joinedSql(bound, literals, consts, depth + 1);
   }
   return PLACEHOLDER;
 }
@@ -367,7 +445,7 @@ function joinedSql(node: ts.Node, literals: Set<ts.Node>): string {
 function offendersIn(source: string, file: string, allowed: ReadonlyMap<string, number>): string[] {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
   const aliases = aliasesOf(sf);
-  const uncovered = collectSites(sf, file, aliases).filter((site) => !callsChokepoint(site.owner, aliases));
+  const uncovered = collectSites(sf, file, aliases).filter((site) => !isCovered(site, aliases));
   const byKey = new Map<string, Site[]>();
   for (const site of uncovered) {
     const key = `${site.file}::${site.fn}::${site.kind}`;
@@ -414,7 +492,53 @@ describe("the injection chokepoint guard (ruling 112)", () => {
   it("every allow-list entry gives a reason", () => {
     expect(ALLOW_LIST.filter((entry) => entry.reason.trim() === "").map((entry) => entry.site)).toEqual([]);
   });
+
+  it("every allow-list reason cites code by file::symbol, never by a line number", () => {
+    expect(ALLOW_LIST.filter((entry) => /\.ts:\d/.test(entry.reason)).map((entry) => entry.site)).toEqual([]);
+  });
+
+  it("every file::symbol cite in an allow-list reason names a declaration in that src file", () => {
+    expect(ALLOW_LIST.flatMap((entry) => missingCites(entry.reason))).toEqual([]);
+  });
+
+  it("a planted cite to a symbol the file does not declare is reported", () => {
+    expect(missingCites("see storage.ts::noSuchSymbolHere and storage.ts::updateFact")).toEqual(["storage.ts::noSuchSymbolHere"]);
+  });
 });
+
+/** The names each src file declares, parsed once per file. */
+const DECLARED_BY_PATH = new Map<string, ReadonlySet<string>>();
+
+function declaredNamesIn(path: string): ReadonlySet<string> {
+  const cached = DECLARED_BY_PATH.get(path);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const names = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    const name = declaredName(node);
+    if (name !== undefined) {
+      names.add(name);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true));
+  DECLARED_BY_PATH.set(path, names);
+  return names;
+}
+
+/** The `file.ts::symbol` cites in a reason that do not resolve to a declaration in the cited src file. */
+function missingCites(reason: string): string[] {
+  const missing: string[] = [];
+  for (const match of reason.matchAll(/([\w-]+\.ts)::(\w+)/g)) {
+    const cite = match[0];
+    const path = sourceFiles().find((candidate) => basename(candidate) === match[1]);
+    if (path === undefined || !declaredNamesIn(path).has(match[2] ?? "")) {
+      missing.push(cite);
+    }
+  }
+  return missing;
+}
 
 /** Negative controls: each shape the guard claims to see is caught, and each shape it claims to clear is not. `bites` is the offender count. */
 const FIXTURES: readonly { readonly label: string; readonly source: string; readonly bites: number }[] = [
@@ -444,6 +568,12 @@ const FIXTURES: readonly { readonly label: string; readonly source: string; read
   { label: "an INSERT OR REPLACE into facts", source: 'function seed(db: Db) { db.prepare("INSERT OR REPLACE INTO facts (id, status) VALUES (?, ?)"); }', bites: 1 },
   { label: "an updateFact subject write", source: 'function edit(db: Db, s: string) { updateFact(db, "id", { subject: s }); }', bites: 1 },
   { label: "an updateFact value write", source: 'function edit(db: Db, v: string) { updateFact(db, "id", { value: v }); }', bites: 1 },
+  { label: "a const SQL head joined to a literal", source: 'function raw(db: Db) { const head = "UPDATE facts "; db.prepare(head + "SET status = ? WHERE id = ?"); }', bites: 1 },
+  { label: "an array of SQL parts joined", source: 'function raw(db: Db) { db.prepare(["UPDATE facts", "SET status = ? WHERE id = ?"].join(" ")); }', bites: 1 },
+  { label: "a memo-wrapped arrow revive beside a screen", source: 'export const lift = memo((db: Db, id: string) => setFactStatus(db, id, "active"));\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
+  { label: "a screen result read by an unrelated branch", source: 'function drop(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold) log(); setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a write inside a branch on the screen result", source: 'function good(db: Db, f: Fact) { if (!injectionHoldFor(f)) setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a status argument computed from the screen result", source: 'function good(db: Db, f: Fact) { const hold = injectionHoldFor(f); setFactStatus(db, f.id, hold === null ? "active" : "pending"); }', bites: 0 },
 ];
 
 describe("the guard bites on each shape it claims to see", () => {

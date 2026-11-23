@@ -843,6 +843,8 @@ export interface RetrieveOutcome {
   readonly zeroSignal: boolean;
   /** True only when a backend was configured, the dense step ran for a non-empty query, and it contributed no rank list: loading it or embedding the query failed, or no candidate vector matched the query vector's length. False when none is configured, when the backend answered, and when the caller's budget was too small to try (a deliberate choice, not a degradation); a store whose vectors came from another model is flagged by the seam (`planEmbeddingRanking`), not here. */
   readonly embeddingDegraded: boolean;
+  /** Ids of the contested facts the read-time injection screen held in this call (`resolveContradictions`'s `readTimeHolds`). The caller records one `capture_held_injection` row per id (storage.ts `recordReadTimeHold`); retrieval itself writes nothing, since it never takes a database handle. */
+  readonly readTimeHolds: readonly string[];
 }
 
 /** Whether `fact` has been written into a rule file by the user (`Fact.codified_by` names it), which keeps it out of every injected recall. An empty or whitespace-only value counts as unset, so a blank ref can never withhold a fact. */
@@ -881,7 +883,7 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   // Superseded facts are excluded up front — "kept for audit, not surfaced" (P4) is unconditional, unlike pending/contested which can still appear (caveated) outside --hint-format. A hold whose holder is gone, superseded, pending, codified or expired is released first, from the pool as handed in: a superseded holder is dropped by the filter below.
   const released = releaseLapsedHoldsIn(facts, (holder) => holderStillRecalled(holder, options.root, anchorDeadline, options.anchorCacheStore));
   const liveCandidates = released.filter((fact) => fact.status !== "superseded");
-  const { facts: resolved } = resolveContradictions(liveCandidates);
+  const { facts: resolved, readTimeHolds } = resolveContradictions(liveCandidates);
   // A codified fact (`Fact.codified_by`) is already in a rule file the host loads, so injecting it again is redundant. Dropped after contradiction resolution, not before, so a codified fact still supersedes its rivals; clearing `codified_by` is all it takes to bring it back.
   const pool = resolved.filter((fact) => fact.status !== "superseded" && !isCodified(fact));
 
@@ -896,7 +898,7 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   const filtered = pool.filter((fact) => !shadowed.has(fact.id) && matchesFilters(fact, options, now));
   if (filtered.length === 0) {
     // `zeroSignal: false` here, not `true`: this is an empty candidate pool (nothing survived scope/status filtering, possibly an empty store), not a real pool that no rank list could match against. The seam's "nothing matched this query" footer clause keys off `zeroSignal` specifically to describe the latter -- asserting it here would fire that clause for an empty store, which has nothing to do with the query at all.
-    return { results: [], totalNonWithheld: 0, shownNonWithheld: 0, anchorBudgetHits: 0, withheldCount: 0, zeroSignal: false, embeddingDegraded: false };
+    return { results: [], totalNonWithheld: 0, shownNonWithheld: 0, anchorBudgetHits: 0, withheldCount: 0, zeroSignal: false, embeddingDegraded: false, readTimeHolds };
   }
 
   const bm25Scores = computeBm25Scores(filtered, options.query);
@@ -1037,5 +1039,6 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
     withheldCount,
     zeroSignal,
     embeddingDegraded,
+    readTimeHolds,
   };
 }
