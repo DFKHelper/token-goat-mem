@@ -42,7 +42,8 @@ export function reconcileContradictions(db: Database.Database, event: string): r
   for (const update of updates) {
     // A reinstatement of a contested row never lifts one the injection screen still holds; a transition into contested or superseded is not a lift and passes through.
     const nextStatus = update.previousStatus === "contested" ? reinstatementStatus(db, update.factId, update.nextStatus) : update.nextStatus;
-    setStatusWithAudit(db, update.factId, nextStatus, event, update.reason);
+    const detail = nextStatus === update.nextStatus ? update.reason : `held ${nextStatus} by the injection screen instead of ${update.nextStatus}`;
+    setStatusWithAudit(db, update.factId, nextStatus, event, detail);
   }
   return updates;
 }

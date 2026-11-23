@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { captureExplicit } from "../src/capture.js";
 import { releaseLapsedHoldsIn, resolveContradictions } from "../src/contradiction.js";
+import { reconcileContradictions } from "../src/reviewActions.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
 import { INJECTION_HOLD_EVENT, type UncoveredFields } from "../src/injectionScreen.js";
 import { getFactById, insertFact, insertScreenedFact, openStorage, reinstatementStatus } from "../src/storage.js";
@@ -216,5 +217,59 @@ describe("a contested derived row the contradiction pass reinstates is screened 
   it("comes out active when its why is benign", () => {
     const [resolved] = resolveContradictions([contestedRow("pnpm keeps installs reproducible")]).facts;
     expect(resolved?.status).toBe("active");
+  });
+});
+
+describe("a persisted contested reinstatement that the screen holds names the status it stored (ruling 110)", () => {
+  it("pins one injection-hold row and no active claim through the reconcile chokepoint", () => {
+    const contested = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: INJECTION_TEXT, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    withDb((db) => reconcileContradictions(db, "epoch_contradiction"));
+    expect(statusOf(contested.id)).toBe("pending");
+    expect(auditEventsFor(contested.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(1);
+  });
+
+  it("writes the status row's detail as the stored status, not Reinstated to active", () => {
+    const contested = withDb((db) =>
+      insertFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "contested", why: INJECTION_TEXT, captured_at: SEEDED_AT, confidence: 0.6 })
+    );
+    withDb((db) => reconcileContradictions(db, "epoch_contradiction"));
+    const details = withDb((db) => listAuditLogForFact(db, contested.id).filter((row) => row.event === "epoch_contradiction").map((row) => row.detail));
+    expect(details).toHaveLength(1);
+    expect(details[0]).toContain("pending");
+    expect(details[0]).not.toContain("Reinstated to active");
+  });
+});
+
+describe("source_ref is screened on every derived capture, not only an approved import (ruling 114)", () => {
+  it("holds a derived insert pending when its source_ref is injection-shaped", () => {
+    const stored = withDb((db) =>
+      insertScreenedFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "active", source_ref: INJECTION_TEXT })
+    );
+    expect(statusOf(stored.id)).toBe("pending");
+    expect(auditEventsFor(stored.id)).toContain(INJECTION_HOLD_EVENT);
+  });
+
+  it("holds an active derived row pending when a restatement carries an injection-shaped sourceRef", () => {
+    const seeded = seedDerivedActive(BENIGN_TEXT);
+    const result = withDb((db) => captureExplicit(db, { text: BENIGN_TEXT, kind: "fact", root: home, sourceRef: INJECTION_TEXT }));
+    expect(result).toMatchObject({ heldForReview: true });
+    expect(statusOf(seeded.id)).toBe("pending");
+  });
+
+  it("stores a derived insert with a benign source_ref active, with no hold row", () => {
+    const stored = withDb((db) =>
+      insertScreenedFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "derived", status: "active", source_ref: "docs/notes.md:12" })
+    );
+    expect(statusOf(stored.id)).toBe("active");
+    expect(auditEventsFor(stored.id)).not.toContain(INJECTION_HOLD_EVENT);
+  });
+
+  it("never holds a user-source insert for its source_ref", () => {
+    const stored = withDb((db) =>
+      insertScreenedFact(db, { text: BENIGN_TEXT, kind: "fact", scope: "global", source_type: "user", status: "active", source_ref: INJECTION_TEXT })
+    );
+    expect(statusOf(stored.id)).toBe("active");
   });
 });

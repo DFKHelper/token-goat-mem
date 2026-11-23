@@ -416,7 +416,7 @@ export function insertFact(db: Db, fact: NewFact): Fact {
 
 /** What the screen does to `fact` on insert: the hold reason (or `null`), the status asked for, and whether the status is pushed to `pending`. Shared with `mem import --dry-run` so its report cannot drift from the write. An approved row is screened only on the fields its trust tag does not cover (`why`, `anchor`): a person already released the text in `mem review`, and a verified export (src/exportTrust.ts) says so. */
 export function screenOnInsert(fact: NewFact, approvedByReview: boolean): { readonly hold: HoldReason | null; readonly requested: FactStatus; readonly heldBack: boolean } {
-  const hold = approvedByReview ? uncoveredFieldHold(fact) : holdReasonFor(fact);
+  const hold = approvedByReview ? uncoveredFieldHold(fact) : (holdReasonFor(fact) ?? uncoveredFieldHold(fact));
   const requested = fact.status ?? "active";
   return { hold, requested, heldBack: hold !== null && (requested === "active" || requested === "pinned") };
 }

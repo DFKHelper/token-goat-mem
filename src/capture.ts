@@ -1408,8 +1408,10 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refused.length > 0) {
         return refused;
       }
-      // Restating writes why or anchor onto a live row: an injection-shaped result holds an active or pinned row pending, with the audit row a held capture writes, and nothing else is written.
-      const restatedHold = injectionHoldFor({ ...existing, why: restated.updates.why ?? existing.why, anchor: restated.updates.anchor ?? existing.anchor });
+      // Restating writes why, anchor or source ref onto a live row: an injection-shaped result holds an active or pinned row pending, with the audit row a held capture writes, and nothing else is written.
+      const restatedHold =
+        injectionHoldFor({ ...existing, why: restated.updates.why ?? existing.why, anchor: restated.updates.anchor ?? existing.anchor }) ??
+        injectionHoldFor({ text: "", kind: existing.kind, source_type: existing.source_type, anchor: restated.updates.sourceRef ?? "" });
       if (restatedHold !== null && (existing.status === "active" || existing.status === "pinned")) {
         const held = setFactStatus(db, existing.id, "pending");
         if (held === undefined) {
@@ -1443,8 +1445,11 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refused.length > 0) {
         return refused;
       }
-      // Promoting the pending row would make its restated why or anchor active: an injection-shaped result leaves it waiting in `mem review`, with nothing written.
-      if (injectionHoldFor({ ...primary, why: restated.updates.why ?? primary.why, anchor: restated.updates.anchor ?? primary.anchor }) !== null) {
+      // Promoting the pending row would make its restated why, anchor or source ref active: an injection-shaped result leaves it waiting in `mem review`, with nothing written.
+      if (
+        injectionHoldFor({ ...primary, why: restated.updates.why ?? primary.why, anchor: restated.updates.anchor ?? primary.anchor }) !== null ||
+        injectionHoldFor({ text: "", kind: primary.kind, source_type: primary.source_type, anchor: restated.updates.sourceRef ?? "" }) !== null
+      ) {
         return { fact: primary, heldForReview: true };
       }
       // Explicit capture is always source_type "user"; a promoted suggestion was filed as "derived" and would otherwise lose contradiction precedence to an older user fact.
