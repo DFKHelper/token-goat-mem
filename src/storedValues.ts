@@ -64,6 +64,15 @@ export const HIDDEN_CODE_POINT_RANGES: readonly (readonly [number, number])[] = 
   [0xe0000, 0xe007f],
 ];
 
+/** Zero-width space: `factTextToMarkdownBullet` in cli.ts writes it between backticks and tildes so a fence run cannot open a fence. */
+export const ZERO_WIDTH_SPACE = String.fromCodePoint(0x200b);
+
+/** Soft hyphen, which the injection screen also drops. Kept out of the range list: lower code points have other callers. */
+export const SOFT_HYPHEN_CODE_POINT = 0xad;
+
+/** Byte order mark, which a Windows-written JSON file may start with; the JSONC reader in wiring.ts strips it before parsing. */
+export const BYTE_ORDER_MARK = String.fromCodePoint(0xfeff);
+
 /** Every code point in HIDDEN_CODE_POINT_RANGES, expanded. */
 export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set(
   HIDDEN_CODE_POINT_RANGES.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i))

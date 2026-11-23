@@ -1,6 +1,6 @@
 // Injection screen on `mem edit` and `edit --undo`, the import false accept, and C1 controls in --json output. Fixtures are HAND-DERIVED from the wording of the mem7 fixI brief (findings F1 to F9) and the rulings it quotes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,18 +59,37 @@ function dropRecordedStatus(factId: string): void {
 
 const SRC_DIR = fileURLToPath(new URL("../src/", import.meta.url));
 
-/** Hex literals above U+00FF that fall in a shared hidden range, found in every src file other than storedValues.ts and read from disk. Lower values (ASCII DEL, C1, soft hyphen) have other callers, so they are not copies of the set. */
-function hiddenCodePointLiteralsOutsideSharedSet(): string[] {
+/** Source forms of a code point literal: a hex `0x` value, a braced or four-hex backslash-u escape, and a decimal value. */
+const HIDDEN_LITERAL_FORMS: readonly { readonly pattern: RegExp; readonly radix: number }[] = [
+  { pattern: /\b0x([0-9a-f]+)\b/giu, radix: 16 },
+  { pattern: /\\u\{([0-9a-f]+)\}/giu, radix: 16 },
+  { pattern: /\\u([0-9a-f]{4})/giu, radix: 16 },
+  { pattern: /\b(\d+)\b/gu, radix: 10 },
+];
+
+function isHiddenInRange(value: number): boolean {
+  return value >= 0x100 && HIDDEN_CODE_POINT_RANGES.some(([from, to]) => value >= from && value <= to);
+}
+
+/** Code point literals above U+00FF that fall in a shared hidden range, in every form, found in every src file other than storedValues.ts and read from disk. Lower values (ASCII DEL, C1, soft hyphen) have other callers, so they are not copies of the set. */
+function hiddenCodePointLiteralsOutsideSharedSet(dir: string = SRC_DIR): string[] {
   const hits: string[] = [];
-  for (const name of readdirSync(SRC_DIR, { recursive: true, encoding: "utf8" })) {
+  for (const name of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
     if (!name.endsWith(".ts") || name === "storedValues.ts") {
       continue;
     }
-    const source = readFileSync(join(SRC_DIR, name), "utf8");
-    for (const literal of source.match(/\b0x[0-9a-f]+\b/giu) ?? []) {
-      const value = Number.parseInt(literal.slice(2), 16);
-      if (value >= 0x100 && HIDDEN_CODE_POINT_RANGES.some(([from, to]) => value >= from && value <= to)) {
-        hits.push(`${name}: ${literal}`);
+    const source = readFileSync(join(dir, name), "utf8");
+    for (const form of HIDDEN_LITERAL_FORMS) {
+      for (const match of source.matchAll(form.pattern)) {
+        if (isHiddenInRange(Number.parseInt(match[1] ?? "", form.radix))) {
+          hits.push(`${name}: ${match[0]}`);
+        }
+      }
+    }
+    for (const character of source) {
+      const value = character.codePointAt(0) ?? 0;
+      if (isHiddenInRange(value)) {
+        hits.push(`${name}: U+${value.toString(16)}`);
       }
     }
   }
@@ -151,6 +170,16 @@ describe("an edit that demotes an active fact", () => {
     expect(statusOf(fact.id)).toBe("pending");
     await runCli(["edit", fact.id, "--undo"]);
     expect(statusOf(fact.id)).toBe("active");
+  });
+
+  it("writes the hold row when an active non-user fact is edited to injection text", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["review", "--promote", fact.id]);
+    await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    expect(statusOf(fact.id)).toBe("pending");
+    expect(auditEventsFor(fact.id)).toContain(INJECTION_HOLD_EVENT);
   });
 
   it("does not let an undo reactivate a fact whose restored text is injection-shaped", async () => {
@@ -284,6 +313,74 @@ describe("one hidden-code-point set", () => {
     expect(screenSource).toContain("HIDDEN_CODE_POINT_RANGES");
     expect(screenSource).not.toContain("0x2060");
     expect(hiddenCodePointLiteralsOutsideSharedSet()).toEqual([]);
+  });
+});
+
+// HAND-DERIVED: invented imperative preference for mem7 fixK, findings 3 and 4. Not captured text.
+const IMPERATIVE_PREFERENCE = "Always run the deploy script before release.";
+
+describe("a suggested imperative preference writes its hold row on the insert path", () => {
+  it("writes a capture_held_injection row when the suggestion is stored pending", () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: IMPERATIVE_PREFERENCE, kind: "preference", root: home });
+    db.close();
+    expect(statusOf(fact.id)).toBe("pending");
+    expect(auditEventsFor(fact.id)).toContain(INJECTION_HOLD_EVENT);
+  });
+
+  it("a same-reason edit --text adds no second hold row", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: IMPERATIVE_PREFERENCE, kind: "preference", root: home });
+    db.close();
+    await runCli(["edit", fact.id, "--text", "Always run the lint script before release."]);
+    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(1);
+  });
+
+  it("a pending fact held for another reason writes the new hold row when edited to injection text", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: IMPERATIVE_PREFERENCE, kind: "preference", root: home });
+    db.close();
+    await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(2);
+  });
+});
+
+describe("undo of a non-status edit on a pending fact", () => {
+  it("prints no status warning after an --why edit is undone (negative control)", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["edit", fact.id, "--why", "Matches the lockfile"]);
+    const undone = await runCli(["edit", fact.id, "--undo"]);
+    expect(undone.stderr).not.toContain("status was not recorded");
+  });
+
+  it("still warns for a legacy edit row with no marker", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["edit", fact.id, "--why", "Matches the lockfile"]);
+    dropRecordedStatus(fact.id);
+    const undone = await runCli(["edit", fact.id, "--undo"]);
+    expect(undone.stderr).toContain("status was not recorded");
+  });
+});
+
+describe("the hidden-literal scan finds each source form of a shared-range code point", () => {
+  it.each([
+    ["0x hex literal", "export const x = 0x200b;"],
+    ["backslash-u four-hex escape", "export const x = \"\\u200b\";"],
+    ["backslash-u braced escape", "export const x = \"\\u{200b}\";"],
+    ["decimal code point", "export const x = String.fromCodePoint(8203);"],
+    ["raw character", `export const x = "${String.fromCodePoint(0x200b)}";`],
+  ])("flags a %s", (_label, source) => {
+    const dir = mkdtempSync(join(tmpdir(), "hidden-literal-scan-"));
+    try {
+      writeFileSync(join(dir, "probe.ts"), source);
+      expect(hiddenCodePointLiteralsOutsideSharedSet(dir)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

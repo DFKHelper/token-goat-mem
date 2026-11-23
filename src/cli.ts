@@ -114,7 +114,7 @@ import {
 } from "./embeddings.js";
 import { importFromJson, JSON_EXPORT_SCHEMA_VERSION, planImportFromJson } from "./exportImport.js";
 import { loadExportTrustKey, trustFieldsFor } from "./exportTrust.js";
-import { checkCodifiedBy, escapeForTerminal } from "./storedValues.js";
+import { checkCodifiedBy, escapeForTerminal, ZERO_WIDTH_SPACE } from "./storedValues.js";
 import { importFromMarkdown, planImportFromMarkdown, type ImportOutcome } from "./import.js";
 import {
   checkClaudeHookHealth,
@@ -263,7 +263,8 @@ function describeEdit(before: Fact, after: Fact, patch: FactUpdate, allowlist: r
 
 /** The reversal payload `mem edit --undo` needs: a JSON object of only the fields `patch` actually touched, each mapped to the value `before` held for it. Scoped to the touched fields rather than every editable field on the fact so an edit that only ever set `--text` cannot be undone into clobbering a `--scope` no one asked to change back. */
 function buildEditPriorPayload(before: Fact, patch: FactUpdate, allowlist: readonly string[], screenContext: string): string {
-  const prior: Partial<Record<EditableFactField, unknown>> = {};
+  // Marks a row this code wrote, so undo can tell a legacy row (no status recorded) from a non-status edit that never needed one.
+  const prior: Partial<Record<EditableFactField, unknown>> & { statusTracked?: true } = { statusTracked: true };
   // An edit that demotes an active or pinned fact also records its status, so undo restores the status the edit changed.
   const demotes = editHoldFor(before, patch) !== null && (before.status === "active" || before.status === "pinned") && !("status" in patch);
   const touched: FactUpdate = demotes ? { ...patch, status: before.status } : patch;
@@ -301,7 +302,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   if (last.priorJson === undefined) {
     throw new UsageError(`fact ${fact.id}'s last edit has no recoverable prior value recorded -- nothing to undo`);
   }
-  const patch = JSON.parse(last.priorJson) as FactUpdate;
+  const { statusTracked, ...patch } = JSON.parse(last.priorJson) as FactUpdate & { statusTracked?: true };
   // A prior value that tripped secret screening was never stored -- the marker was stored in its place. Restoring it would write "[redacted: possible secret -- ...]" in as the fact's text and report success, which is worse than refusing: the original is gone either way, but a refusal says so. The fact's current value is untouched and still settable by hand with `mem edit`.
   const redactedFields = Object.entries(patch)
     .filter(([, value]) => typeof value === "string" && value.startsWith(REDACTED_PRIOR_VALUE_PREFIX))
@@ -330,7 +331,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   });
   // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
   const restoredFact = tx.immediate();
-  if (!("status" in patch) && restoredFact.status === "pending") {
+  if (statusTracked !== true && !("status" in patch) && restoredFact.status === "pending") {
     process.stderr.write(`fact ${fact.id} is ${restoredFact.status}: its status was not recorded for this edit, so undo restored the text only\n`);
   }
   if (createdHold) {
@@ -689,7 +690,7 @@ function factTextToMarkdownBullet(text: string): string {
   // A fact whose text is empty (or entirely whitespace) after collapsing would otherwise render as a bare "- " bullet; extractMarkdownBullets already discards a bullet whose captured text is empty (`text.length === 0`), so an untouched empty bullet round-trips to nothing. Render a visible placeholder instead of a silently-dropped line.
   const nonEmpty = collapsed.length === 0 ? "(empty fact text)" : collapsed;
   // FENCE_RE (`^\s*(```|~~~)`) only fires when a line *opens* with a fence marker after optional leading whitespace; the `- ` marker this bullet is always prefixed with already makes that impossible here. Still break up an embedded fence run with a zero-width space -- this file is published as a shareable, git-reviewable artifact (see --format's help), and a fence sequence quoted mid-text should not read as a real fence opener to some *other* markdown renderer or a future importer that lifts the `- ` requirement.
-  return nonEmpty.replace(/(`{3,}|~{3,})/gu, (run) => run.split("").join("\u200b"));
+  return nonEmpty.replace(/(`{3,}|~{3,})/gu, (run) => run.split("").join(ZERO_WIDTH_SPACE));
 }
 
 /** `mem export --format md` -- a lossy, human/git-shareable rendering of the same filtered fact set `--format json` exports full-fidelity. Grouped by kind under a level-2 heading, every bullet kept top-level (no nesting) so `NON_PREFERENCE_HEADING_RE`'s nested-bullet suppression never applies regardless of heading text. The leading HTML comment is invisible to `extractMarkdownBullets` (matches neither `HEADING_RE` nor `BULLET_RE`) and records provenance plus the lossiness caveat directly in the artifact, not just in `--help`. */

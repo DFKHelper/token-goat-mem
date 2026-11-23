@@ -426,7 +426,7 @@ export function insertScreenedFact(db: Db, fact: NewFact, options: { readonly ap
   const { hold, requested, heldBack } = screenOnInsert(fact, options.approvedByReview === true);
   const tx = db.transaction((): Fact => {
     const stored = insertFact(db, heldBack ? { ...fact, status: "pending" } : fact);
-    if (hold !== null && (heldBack || hold.injectionShaped)) {
+    if (hold !== null) {
       // The reason names the shapes, never the matched text.
       insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${heldBack ? `held pending instead of ${requested}` : `stored ${stored.status}`}: ${hold.reason}` });
     }
