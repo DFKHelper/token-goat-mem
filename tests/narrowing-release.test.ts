@@ -14,7 +14,8 @@ import { recallScopeCovers } from "../src/projectIdentity.js";
 import { retrieve } from "../src/retrieval.js";
 import { deleteFact, getFactById, insertFact, listFacts, openStorage, setFactStatus, updateFact } from "../src/storage.js";
 import type { Fact } from "../src/types.js";
-import { runCli } from "./support/cli.js";
+import { primeHookStdin } from "../src/hook-envelope.js";
+import { extractRememberedId, runCli } from "./support/cli.js";
 
 const BROAD = "Run every task and subtask on the smallest model available.";
 const BROAD_TWO = "Run every task and every subtask on the smallest model available.";
@@ -389,6 +390,21 @@ describe("F2: a hold is withheld only where its holder is recalled too (HAND-DER
     expect(recalled.exitCode ?? 0).toBe(0);
     expect(recalled.stdout).toContain(held.id);
     expect(recalled.stdout).not.toContain(holder.id);
+  });
+
+  // HAND-DERIVED: the two texts are the ones the mem7 dogfood run stored with `mem remember --kind preference`, no --root, then read back through `mem hook session-start` under another project root.
+  it("keeps a narrowing-held older preference out of `mem hook session-start` run under a project root other than the one it was stored from", async () => {
+    const olderId = extractRememberedId(await runCli(["remember", "--kind", "preference", BROAD]));
+    const newerId = extractRememberedId(await runCli(["remember", "--kind", "preference", REVERSED]));
+    expect(stateOf(olderId)?.status).toBe("contested");
+    const plain = await runCli(["recall", "--hint-format", "--root", home]);
+    expect(plain.stdout, `recall --hint-format injected the held id ${olderId}`).not.toContain(olderId);
+    vi.stubEnv("CLAUDE_PROJECT_DIR", home);
+    primeHookStdin("");
+    const started = await runCli(["hook", "session-start"]);
+    expect(started.exitCode ?? 0).toBe(0);
+    expect(started.stdout).toContain(newerId);
+    expect(started.stdout, `session-start injected the held id ${olderId}`).not.toContain(olderId);
   });
 
   it("releases a stored hold on a CLI recall at a root the holder is not bound to, and keeps it where the holder is bound", async () => {

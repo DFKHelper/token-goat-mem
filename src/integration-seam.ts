@@ -550,6 +550,7 @@ interface RawFactRow {
   readonly status: Fact["status"];
   readonly confidence: number;
   readonly prior_status: Fact["status"] | null;
+  readonly held_by: string | null;
   readonly codified_by: string | null;
   readonly embedding?: Buffer | null;
 }
@@ -564,7 +565,7 @@ function queryAllFacts(db: ReturnType<typeof openStorage>, withEmbeddings = fals
       // `prior_status` is not decoration here: `resolveContradictions` reinstates a fact whose rival is gone and restores `prior_status` when that fact was `pinned` before it was contested. Selecting without the column made every reinstatement in the hint path land on `active`, quietly stripping a pinned fact of its decay exemption on the one surface another tool consumes programmatically. `scope_repo` had the same defect once already fixed here: omitting it left every project fact invisible to a second clone or worktree of the same repository, because `isInScope` falls back to `identityMatches(undefined, root)`, which is always false. General rule: any `facts` column that a reader downstream of this function depends on -- directly or through a helper like `isInScope` or `resolveContradictions` -- must be added to this SELECT, or it silently reads as absent on this path only, with the CLI's own SELECT (storage.ts) unaffected.
       `SELECT id, text, kind, subject, value, scope, scope_root as scopeRoot, scope_repo as scopeRepo,
               capture_root as captureRoot, source_type, source_ref, why, captured_at, anchor, status, confidence,
-              prior_status, codified_by${withEmbeddings ? ", embedding" : ""}
+              prior_status, held_by, codified_by${withEmbeddings ? ", embedding" : ""}
        FROM facts`
     )
     .all();
@@ -590,6 +591,7 @@ function toFact(row: RawFactRow): Fact {
     status: row.status,
     confidence: row.confidence,
     prior_status: row.prior_status,
+    held_by: row.held_by,
     codified_by: row.codified_by,
     embedding: row.embedding === undefined || row.embedding === null ? null : unpackEmbedding(row.embedding),
   };
