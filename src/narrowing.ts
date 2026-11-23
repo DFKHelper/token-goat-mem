@@ -7,7 +7,7 @@ import { computeProjectIdentityGroups, holderCounts, isNarrowingHold, reinstated
 import { insertAuditLog } from "./db.js";
 import { extractFacets } from "./facets.js";
 import { recallScopeCovers } from "./projectIdentity.js";
-import { getFactById, listFacts, setFactStatus } from "./storage.js";
+import { getFactById, listFacts, reinstatementStatus, setFactStatus } from "./storage.js";
 import type { Fact } from "./types.js";
 
 /** Audit event written on the older fact when a newer one narrows it. */
@@ -292,7 +292,7 @@ export function releaseLapsedHolds(db: Database.Database, usable: (holder: Fact)
     if (reason === null) {
       continue;
     }
-    setFactStatus(db, held.id, reinstatedStatus(held));
+    setFactStatus(db, held.id, reinstatementStatus(db, held.id, reinstatedStatus(held)));
     insertAuditLog(db, { event: NARROWING_RELEASED_EVENT, factId: held.id, detail: `released hold held by ${held.held_by}: ${reason}` });
     released.push(held.id);
   }

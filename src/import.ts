@@ -15,7 +15,7 @@ import { MAX_IMPORT_FILE_SIZE_BYTES } from "./exportImport.js";
 import { readFileWithErrorMapping, statFileWithErrorMapping } from "./fileUtils.js";
 import { isBoundToRoot } from "./projectIdentity.js";
 import { factsByTextHash, listFacts } from "./storage.js";
-import type { Fact, FactKind, FactScope } from "./types.js";
+import type { Fact, FactKind, FactScope, FactStatus } from "./types.js";
 import { endMarkerForBlockStart } from "./wiring.js";
 
 /** Thrown for a file-read problem (missing file, permission denied, etc.) -- distinct from per-bullet candidate problems which are reported as `skipped_error` outcomes instead. Registered in `cli.ts`'s `exitCodeForError` as a user error (exit 1): a missing `--from-md` file is bad input, not an internal bug. */
@@ -213,7 +213,14 @@ export interface ImportCandidate {
 }
 
 export type ImportOutcome =
-  | { readonly status: "imported"; readonly candidate: ImportCandidate; readonly fact: Fact; readonly droppedHeldBy?: string }
+  | {
+      readonly status: "imported";
+      readonly candidate: ImportCandidate;
+      readonly fact: Fact;
+      readonly droppedHeldBy?: string;
+      /** Set only by a JSON restore that did not trust the row's labels (no verifying tag, no `--trust`): the trust fields the file named and this restore did not keep, and the status the file asked for. */
+      readonly untrusted?: { readonly dropped: readonly string[]; readonly requestedStatus: FactStatus | null };
+    }
   | { readonly status: "skipped_duplicate"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_known"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_error"; readonly candidate: ImportCandidate; readonly reason: string }

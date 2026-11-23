@@ -6,11 +6,20 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot } from "./anchors.js";
 import { CaptureValidationError, InvalidAnchorError, loadAllowlist, screenFactFields, validateFactFieldsOrThrow } from "./capture.js";
 import { insertAuditLog, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
+import { loadExportTrustKey, verifyRowTag, type TrustedRow } from "./exportTrust.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import type { ImportCandidate, ImportOutcome, ImportResult } from "./import.js";
 import { readFileWithErrorMapping, statFileWithErrorMapping } from "./fileUtils.js";
 import { identityMatches, normalizeProjectIdentity } from "./projectIdentity.js";
 import { MS_PER_DAY, parseStrictIsoTimestamp } from "./timeUtils.js";
+import {
+  checkCapturedHost,
+  checkCodifiedBy,
+  checkHeldBy,
+  checkPlainText,
+  MAX_CAPTURED_MODEL_LENGTH,
+  MAX_CAPTURED_PROJECT_LENGTH,
+} from "./storedValues.js";
 import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
 import { FACT_KINDS, FACT_SCOPES, FACT_STATUSES } from "./types.js";
 import type { Fact, FactKind, FactScope, FactSourceType, FactStatus, NewFact } from "./types.js";
@@ -41,6 +50,8 @@ interface ParsedEntry {
   readonly reason: string | null;
   /** The `superseded_by` id this entry's export row named, or `null` when absent or not a non-empty string. Not a `NewFact` field (there is no `superseded_by` fact column) so it travels alongside the parsed fact rather than inside it, to be resolved against the post-import store once every fact in the file has landed (`importFromJson`) -- see that function for why per-row resolution during this parse would drop a winner named later in the same file. */
   readonly supersededByRaw: string | null;
+  /** The row as the file states its trust fields, with the tag the file carries, for `verifyRowTag`. Absent when `newFact` is `null`. */
+  readonly trust?: { readonly row: TrustedRow; readonly tag: unknown };
 }
 
 /** The optional text columns an export row may carry beyond the core fields, all `string | null` on the wire and absent on an export written before they existed. */
@@ -153,6 +164,23 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
   for (const field of OPTIONAL_TEXT_FIELDS) {
     if (obj[field] !== undefined && obj[field] !== null && typeof obj[field] !== "string") {
       return fail(`facts[${index}] has a non-string, non-null "${field}"`);
+    }
+  }
+  // Stored values are printed back by `mem show` and `mem review`, so each is checked at this boundary: a fact id, a known host name, single-line bounded text, a codified-by reference by the one rule `--codified-by` uses.
+  const checkedFields: readonly (readonly [string, (value: string) => { readonly ok: boolean; readonly reason?: string }])[] = [
+    ["held_by", checkHeldBy],
+    ["captured_host", checkCapturedHost],
+    ["captured_project", (value) => checkPlainText(value, MAX_CAPTURED_PROJECT_LENGTH)],
+    ["captured_model", (value) => checkPlainText(value, MAX_CAPTURED_MODEL_LENGTH)],
+    ["codified_by", checkCodifiedBy],
+  ];
+  for (const [field, check] of checkedFields) {
+    const value = obj[field];
+    if (typeof value === "string") {
+      const checked = check(value);
+      if (!checked.ok) {
+        return fail(`facts[${index}] has an invalid "${field}" ${JSON.stringify(value.slice(0, 80))} (expected ${checked.reason ?? "a valid value"})`);
+      }
     }
   }
   if (obj["confidence"] !== undefined && typeof obj["confidence"] !== "number") {
@@ -293,7 +321,7 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
   for (const field of OPTIONAL_TEXT_FIELDS) {
     const value = obj[field];
     if (typeof value === "string") {
-      newFact[field] = value;
+      newFact[field] = field === "codified_by" ? (checkCodifiedBy(value) as { value: string | null }).value : value;
     } else if (value === null) {
       newFact[field] = null;
     }
@@ -327,7 +355,22 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
     typeof obj["superseded_by"] === "string" && obj["superseded_by"].trim().length > 0 ? obj["superseded_by"] : null;
 
   const candidate: ImportCandidate = { text: candidateText, line: index + 1, sourceRef: `${newFact.id}` };
-  return { candidate, newFact, reason: null, supersededByRaw };
+  const asText = (value: unknown): string | null => (typeof value === "string" ? value : null);
+  const trustRow: TrustedRow = {
+    id: newFact.id,
+    text: newFact.text,
+    kind: newFact.kind,
+    scope: newFact.scope,
+    subject: asText(obj["subject"]),
+    value: asText(obj["value"]),
+    source_type: newFact.source_type,
+    status: asText(obj["status"]) ?? "",
+    prior_status: asText(obj["prior_status"]),
+    held_by: asText(obj["held_by"]),
+    codified_by: asText(obj["codified_by"]),
+    approved_by: asText(obj["approved_by"]),
+  };
+  return { candidate, newFact, reason: null, supersededByRaw, trust: { row: trustRow, tag: obj["trust_tag"] } };
 }
 
 /** Validates the envelope-level `embeddingMeta` field written by `mem export` (the model/dimension `facts[].embedding` vectors were produced by, or `null` when the exporting store never recorded one). Distinguishes three states, matching `EmbeddingMeta | null`'s own null-is-meaningful shape plus "the field does not exist at all": - absent (`undefined`): an envelope written before this field existed. The vectors it carries, if any, have unknown provenance -- never treated as if they came from the model importing them. - `null`: the exporting store had no recorded model (nothing was ever embedded there, or that store was itself already in the unlabelled state) -- also unknown provenance. - `{ model, dimension }`: known provenance, importable as-is into a store recorded under the same model/dimension, or adoptable by a store that has never recorded one of its own. A malformed value is rejected outright, same discipline as every per-fact field in `validateJsonFact`: never coerced into a shape that would make an unknown-provenance vector look labelled. */
@@ -440,6 +483,41 @@ export interface ImportFromJsonOptions {
   readonly root?: string;
   /** When true, behaves exactly like `planImportFromJson` (no DB access, nothing written). */
   readonly dryRun?: boolean;
+  /** The user vouches for the whole file: keep each row's `source_type`, `status`, `prior_status`, `held_by` and `codified_by` as it states them, tag or no tag. For a legacy or foreign export, which carries no trust tag. A derived row still passes the injection screen. Absent or false: only a row whose tag verifies under this install keeps them. */
+  readonly trust?: boolean;
+}
+
+/** What a restore changed on a row it did not trust: the trust fields the file named that were not kept. */
+export interface UntrustedRow {
+  readonly dropped: readonly string[];
+  readonly requestedStatus: FactStatus | null;
+}
+
+/** `fact` treated as derived: `source_type` becomes derived, a pin or a contested status becomes active (both are decisions a person makes, and a contested row's holder is dropped with `held_by`), and `prior_status`, `held_by` and `codified_by` are cleared. Returns the fact and the names of the fields it changed, for the report. */
+function distrustFact(fact: NewFact & { id: string }): { readonly fact: NewFact & { id: string }; readonly dropped: readonly string[] } {
+  const dropped: string[] = [];
+  const next: NewFact & { id: string } = { ...fact };
+  if (next.source_type !== "derived") {
+    dropped.push(`source_type ${next.source_type}`);
+    next.source_type = "derived";
+  }
+  if (next.status === "pinned" || next.status === "contested") {
+    dropped.push(`status ${next.status}`);
+    next.status = "active";
+  }
+  if (next.prior_status !== undefined && next.prior_status !== null) {
+    dropped.push(`prior_status ${next.prior_status}`);
+    next.prior_status = null;
+  }
+  if (typeof next.held_by === "string") {
+    dropped.push("held_by");
+    next.held_by = null;
+  }
+  if (typeof next.codified_by === "string") {
+    dropped.push("codified_by");
+    next.codified_by = null;
+  }
+  return { fact: next, dropped };
 }
 
 /** A pre-decided skip outcome (duplicate or secret) whose audit row is deferred into the import transaction so it can never outlive a rollback of that same transaction. */
@@ -477,12 +555,16 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       : null;
   const stripImportedEmbeddings = !importCompatibleWithTarget && adoptableEmbeddingMeta === null;
 
+  // Read-only: a restore never creates the key. No key means no row can verify, which is the right answer for a store that has never exported.
+  const trustKey = loadExportTrustKey(db, false);
   const candidates = entries.map((entry) => entry.candidate);
   const outcomes: (ImportOutcome | undefined)[] = Array.from({ length: entries.length }, () => undefined);
   const toInsert: {
     readonly index: number;
     readonly newFact: NewFact & { id: string };
     readonly supersededByRaw: string | null;
+    readonly untrusted?: UntrustedRow;
+    readonly approvedByReview: boolean;
   }[] = [];
   const skips: PlannedSkip[] = [];
   const seenIds = new Set<string>();
@@ -527,13 +609,16 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       });
       return;
     }
+    const verified = entry.trust !== undefined && verifyRowTag(trustKey, entry.trust.row, entry.trust.tag);
+    const requestedStatus = entry.newFact.status ?? null;
+    const distrusted = verified || options.trust === true ? null : distrustFact(entry.newFact);
+    const landing = distrusted === null ? entry.newFact : distrusted.fact;
     toInsert.push({
       index,
-      newFact:
-        stripImportedEmbeddings && entry.newFact.embedding !== null
-          ? { ...entry.newFact, embedding: null }
-          : entry.newFact,
+      newFact: stripImportedEmbeddings && landing.embedding !== null ? { ...landing, embedding: null } : landing,
       supersededByRaw: entry.supersededByRaw,
+      ...(distrusted !== null ? { untrusted: { dropped: distrusted.dropped, requestedStatus } } : {}),
+      approvedByReview: verified && entry.trust?.row.approved_by === "review" && entry.newFact.source_type === "derived",
     });
   });
 
@@ -547,7 +632,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       insertAuditLog(db, { event: skip.event, factId: skip.factId, detail: skip.detail });
     }
     let insertedAnyEmbedding = false;
-    for (const { index, newFact } of toInsert) {
+    for (const { index, newFact, untrusted, approvedByReview } of toInsert) {
       // The dedupe check in the classification pass ran before this transaction took the write lock, so a concurrent import can have inserted the same id in between. Re-checking under the lock keeps that case a per-row skip: without it the insert hits the `facts.id` primary key and rolls back this entire batch, so an import that overlaps another by one fact loses every fact it was going to add rather than the one that was already there.
       if (getFactById(db, newFact.id) !== undefined) {
         lateDuplicates.add(index);
@@ -558,7 +643,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
         });
         continue;
       }
-      const fact = insertScreenedFact(db, newFact);
+      const fact = insertScreenedFact(db, newFact, { approvedByReview });
       if (fact.embedding !== null) {
         insertedAnyEmbedding = true;
       }
@@ -566,7 +651,9 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       insertAuditLog(db, {
         event: "json_import",
         factId: fact.id,
-        detail: `imported ${fact.status} ${fact.kind} fact from JSON export (id preserved)`,
+        detail:
+          `imported ${fact.status} ${fact.kind} fact from JSON export (id preserved)` +
+          (untrusted !== undefined ? `; no verified trust tag, treated as derived${untrusted.dropped.length > 0 ? ` (not kept: ${untrusted.dropped.join(", ")})` : ""}` : ""),
       });
     }
 
@@ -626,11 +713,13 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       throw new Error(`exportImport: importFromJson failed to read back an inserted fact at index ${index}`);
     }
     const droppedHeldBy = droppedHolds.get(index);
+    const untrusted = toInsert.find((planned) => planned.index === index)?.untrusted;
     outcomes[index] = {
       status: "imported",
       candidate: candidates[index] as ImportCandidate,
       fact,
       ...(droppedHeldBy !== undefined ? { droppedHeldBy } : {}),
+      ...(untrusted !== undefined ? { untrusted } : {}),
     };
   }
 

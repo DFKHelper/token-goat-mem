@@ -415,8 +415,9 @@ export function insertFact(db: Db, fact: NewFact): Fact {
 }
 
 /** `insertFact` behind the prompt-injection screen (src/injectionScreen.ts): the one write every capture path uses (`capture.ts`'s `writeFact`, which `mem remember`, `mem suggest`, `mem scan-session` and `mem import --from-md` all reach, and `exportImport.ts`). A non-user fact that is injection-shaped, or an imperative preference, requested `active` or `pinned` is stored `pending` instead and gets an audit row `mem review` shows; a user-source fact is stored exactly as asked. The raw `insertFact` stays the storage primitive for seeding and tests, and `tests/injectionScreen.test.ts` pins that no other `src/` file calls it. */
-export function insertScreenedFact(db: Db, fact: NewFact): Fact {
-  const hold = holdReasonFor(fact);
+export function insertScreenedFact(db: Db, fact: NewFact, options: { readonly approvedByReview?: boolean } = {}): Fact {
+  // An approved row skips the screen: a person already released it in `mem review`, and a verified export (src/exportTrust.ts) says so. The approval is written back as the same audit event review writes, so a later export carries it again.
+  const hold = options.approvedByReview === true ? null : holdReasonFor(fact);
   const requested = fact.status ?? "active";
   const heldBack = hold !== null && (requested === "active" || requested === "pinned");
   const tx = db.transaction((): Fact => {
@@ -425,9 +426,47 @@ export function insertScreenedFact(db: Db, fact: NewFact): Fact {
       // The reason names the shapes, never the matched text.
       insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${heldBack ? `held pending instead of ${requested}` : `stored ${stored.status}`}: ${hold.reason}` });
     }
+    if (options.approvedByReview === true) {
+      insertAuditLog(db, { event: "review_promote", factId: stored.id, detail: "approval restored from a verified export: approved by review" });
+    }
     return stored;
   });
   return tx.immediate();
+}
+
+/** Audit events by which a person explicitly released a held fact: `mem review --promote`, and `mem remember` restating a fact that was held only for its source. */
+const HOLD_RELEASE_EVENTS: readonly string[] = ["review_promote", "capture_reaffirmed_pending_promoted"];
+
+/** The marker `holdReasonFor` writes into the hold detail when an injection shape matched (as opposed to the imperative-needs-a-user-source rule). */
+const INJECTION_SHAPED_MARKER = "injection-shaped";
+
+/** Whether the injection screen holds `factId` and no person has released it since: the newest `capture_held_injection` row has no later promote. With `injectionShapedOnly`, only a hold that named an injection shape counts, so a preference held just for its non-user source stays releasable by `mem remember`. */
+export function isHeldByScreen(db: Db, factId: string, options: { readonly injectionShapedOnly?: boolean } = {}): boolean {
+  const rows = db
+    .prepare<[string], { event: string; detail: string | null }>("SELECT event, detail FROM audit_log WHERE fact_id = ? ORDER BY rowid")
+    .all(factId);
+  let held = false;
+  for (const row of rows) {
+    if (row.event === INJECTION_HOLD_EVENT) {
+      held = options.injectionShapedOnly !== true || (row.detail ?? "").includes(INJECTION_SHAPED_MARKER);
+    } else if (HOLD_RELEASE_EVENTS.includes(row.event)) {
+      held = false;
+    }
+  }
+  return held;
+}
+
+/** Whether a person promoted `factId` in `mem review` and nothing has held it since: the newest of its `capture_held_injection` and `review_promote` rows is the promote. What `mem export` records as `approved_by`. */
+export function isApprovedByReview(db: Db, factId: string): boolean {
+  const rows = db
+    .prepare<[string, string], { event: string }>("SELECT event FROM audit_log WHERE fact_id = ? AND event IN (?, 'review_promote') ORDER BY rowid")
+    .all(factId, INJECTION_HOLD_EVENT);
+  return rows.at(-1)?.event === "review_promote";
+}
+
+/** The status a reinstatement (a narrowing release, a contradiction reinstatement) may give `factId`: `pending` instead of `active` or `pinned` while the injection screen still holds it, so no automatic path lifts a held row into circulation. Any other status passes through. */
+export function reinstatementStatus(db: Db, factId: string, status: FactStatus): FactStatus {
+  return (status === "active" || status === "pinned") && isHeldByScreen(db, factId) ? "pending" : status;
 }
 
 /** Every stored fact whose text normalizes the same as `text` -- a single-text-lookup: "does a fact with this normalized text already exist?", asked once per candidate rather than indexing the whole store, for a caller that only ever looks up a handful of candidates against one that may hold many more facts than that. Feeds `mem scan-session`'s cross-scan idempotency guard: the Stop hook fires at the end of every assistant turn, so the same sentence is re-extracted for the rest of the session, and matching on text rather than a session marker is what keeps a *rejected* candidate rejected -- a rejected fact is still in the store as `superseded`, so re-filing it would resurrect a decision the user already made. Narrows via `idx_facts_text_hash` first, then re-checks `normalizeFactText` equality in JS on the (small) candidate set -- a `text_hash` collision must never be treated as a text match on its own, and SQL `LOWER()` folds ASCII only, so a clause built on it can miss a stored row outright when the two sides disagree on the case of a non-ASCII letter ("Émacs" stored, "émacs" queried). */
@@ -871,12 +910,12 @@ export function getUsefulnessCounts(db: Db): Map<string, { surfaced: number; use
   return new Map(rows.map((row) => [row.fact_id, { surfaced: row.surfaced, used: row.used }]));
 }
 
-/** How widely a statement holds: the distinct non-null `captured_project` and `captured_host` values across every preference row sharing its `text_hash`, so a fact and the duplicates or merged copies of it count together. `COUNT(DISTINCT col)` skips NULL, so a row with no capture context contributes nothing. Superseded rows count (a merged duplicate is superseded); pending, contested and rejected ones do not. One grouped query, keyed by `text_hash`, for the same budget reason as {@link getUsefulnessCounts}. A key with both counts 0 is left out: nothing is known, and the display says nothing. */
+/** How widely a statement holds: the distinct non-null `captured_project` and `captured_host` values across every preference row sharing its `text_hash`, so a fact and the duplicates or merged copies of it count together. `COUNT(DISTINCT col)` skips NULL, so a row with no capture context contributes nothing. Only rows still in force count (active or pinned): a superseded copy (forgotten, rejected or merged away), a pending or a contested one does not. One grouped query, keyed by `text_hash`, for the same budget reason as {@link getUsefulnessCounts}. A key with both counts 0 is left out: nothing is known, and the display says nothing. */
 export function getHeldInCounts(db: Db): Map<string, { projects: number; hosts: number }> {
   const rows = db
     .prepare<[], { text_hash: string; projects: number; hosts: number }>(
       "SELECT text_hash, COUNT(DISTINCT captured_project) AS projects, COUNT(DISTINCT captured_host) AS hosts FROM facts " +
-        "WHERE kind = 'preference' AND text_hash IS NOT NULL AND status IN ('active', 'pinned', 'superseded') " +
+        "WHERE kind = 'preference' AND text_hash IS NOT NULL AND status IN ('active', 'pinned') " +
         "GROUP BY text_hash HAVING projects > 0 OR hosts > 0"
     )
     .all();

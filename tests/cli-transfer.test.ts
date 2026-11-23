@@ -565,7 +565,7 @@ describe("mem import --from-json (full-fidelity round-trip)", () => {
     const targetHome = mkdtempSync(join(tmpdir(), "mem-import-target-"));
     process.env["TOKEN_GOAT_MEM_HOME"] = targetHome;
     try {
-      const imported = await runCli(["import", "--from-json", jsonPath]);
+      const imported = await runCli(["import", "--from-json", jsonPath, "--trust"]);
       expect(imported.exitCode).toBe(0);
       expect(imported.stdout).toContain("imported 1 of 1 candidate fact(s)");
 

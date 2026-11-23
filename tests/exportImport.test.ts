@@ -206,7 +206,7 @@ afterEach(() => {
 
 describe("importFromJson", () => {
   it("imports a fact preserving its original id, status, confidence, and captured_at", () => {
-    const result = importFromJson(db, { path: jsonPath, root });
+    const result = importFromJson(db, { path: jsonPath, root, trust: true });
     expect(result.outcomes).toHaveLength(1);
     const outcome = result.outcomes[0];
     expect(outcome?.status).toBe("imported");
@@ -592,7 +592,7 @@ describe("importFromJson", () => {
     };
     writeFileSync(jsonPath, envelope([VALID_FACT, pinnedFact]), "utf8");
 
-    const result = importFromJson(db, { path: jsonPath, root });
+    const result = importFromJson(db, { path: jsonPath, root, trust: true });
     expect(result.outcomes).toHaveLength(2);
     expect(result.outcomes[0]?.status).toBe("imported");
     expect(result.outcomes[1]?.status).toBe("imported");

@@ -6,7 +6,7 @@ import { detectContradictions, type FactStatusUpdate } from "./contradiction.js"
 import { insertAuditLog, lastStateChangingAuditRow, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
 import { releaseLapsedHolds } from "./narrowing.js";
 import { holderStillRecalled } from "./retrieval.js";
-import { listFacts, setFactStatus, updateFact } from "./storage.js";
+import { listFacts, reinstatementStatus, setFactStatus, updateFact } from "./storage.js";
 import type { FactStatus } from "./types.js";
 
 /** Flips a fact's status and writes its audit-log row inside a single transaction, so a crash between the two never leaves a persisted status change with no audit trail (the crash-window class commit bb38b1e closed for remember/suggest/edit/forget/pin/promote/reject). All status- changing commands (and the retention pass's per-contradiction resolution) funnel through here. */
@@ -40,7 +40,9 @@ export function reconcileContradictions(db: Database.Database, event: string): r
   const pool = listFacts(db, { status: ["active", "pinned", "contested"] });
   const { updates } = detectContradictions(pool);
   for (const update of updates) {
-    setStatusWithAudit(db, update.factId, update.nextStatus, event, update.reason);
+    // A reinstatement of a contested row never lifts one the injection screen still holds; a transition into contested or superseded is not a lift and passes through.
+    const nextStatus = update.previousStatus === "contested" ? reinstatementStatus(db, update.factId, update.nextStatus) : update.nextStatus;
+    setStatusWithAudit(db, update.factId, nextStatus, event, update.reason);
   }
   return updates;
 }

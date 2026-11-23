@@ -113,6 +113,8 @@ import {
   resolveConfiguredEmbeddingBackend,
 } from "./embeddings.js";
 import { importFromJson, JSON_EXPORT_SCHEMA_VERSION, planImportFromJson } from "./exportImport.js";
+import { loadExportTrustKey, trustFieldsFor } from "./exportTrust.js";
+import { checkCodifiedBy, escapeForTerminal } from "./storedValues.js";
 import { importFromMarkdown, planImportFromMarkdown, type ImportOutcome } from "./import.js";
 import {
   checkClaudeHookHealth,
@@ -160,6 +162,7 @@ import {
   deleteRecallLogOlderThan,
   deleteSourcesOlderThan,
   getEmbeddingMeta,
+  isApprovedByReview,
   getEntityKeysByFact,
   getEntityOverlapForQuery,
   getEpoch,
@@ -324,19 +327,13 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
 // ─────────────────────────────────────────────────────────────────────────── CLI-boundary validation ───────────────────────────────────────────────────────────────────────────
 
 
-/** Longest `--codified-by` reference accepted: a path or a rule name, never prose. */
-const MAX_CODIFIED_BY_LENGTH = 200;
-
-/** `--codified-by <ref>`: the trimmed reference, or null for an empty one (which clears the field and so restores injection). Refuses control characters and anything longer than {@link MAX_CODIFIED_BY_LENGTH}, since the ref is printed back by `mem show` and `mem review`. */
+/** `--codified-by <ref>`: the trimmed reference, or null for an empty one (which clears the field and so restores injection). Refuses control characters and anything longer than the shared limit (src/storedValues.ts), since the ref is printed back by `mem show` and `mem review`. */
 function parseCodifiedBy(raw: string): string | null {
-  const ref = raw.trim();
-  if (ref.length === 0) {
-    return null;
+  const checked = checkCodifiedBy(raw);
+  if (!checked.ok) {
+    throw new UsageError(`--codified-by must be ${checked.reason}`);
   }
-  if (ref.length > MAX_CODIFIED_BY_LENGTH || /\p{Cc}/u.test(ref)) {
-    throw new UsageError(`--codified-by must be a single-line reference of at most ${MAX_CODIFIED_BY_LENGTH} characters (a file path or rule name)`);
-  }
-  return ref;
+  return checked.value;
 }
 
 function parseFactKind(raw: string): FactKind {
@@ -467,10 +464,10 @@ async function attachEmbeddingBestEffort(fact: Fact): Promise<void> {
 // ─────────────────────────────────────────────────────────────────────────── Formatting ───────────────────────────────────────────────────────────────────────────
 
 function formatFactSummary(fact: Fact): string {
-  const kv = fact.subject !== null ? ` ${fact.subject}=${fact.value ?? ""}` : "";
+  const kv = fact.subject !== null ? ` ${escapeForTerminal(fact.subject)}=${escapeForTerminal(fact.value ?? "")}` : "";
   const scopeRoot = fact.scope !== "global" ? (fact.scopeRoot ?? null) : null;
-  const binding = scopeRoot !== null ? ` @${scopeRoot}` : "";
-  return `${fact.id}  [${fact.kind}/${fact.status}${binding}]${kv}  ${fact.text}`;
+  const binding = scopeRoot !== null ? ` @${escapeForTerminal(scopeRoot)}` : "";
+  return `${fact.id}  [${fact.kind}/${fact.status}${binding}]${kv}  ${escapeForTerminal(fact.text)}`;
 }
 
 /** What `mem show` knows about the fact that replaced this one: the id recovered from the audit log, and the winner itself when it is still in the store (`mem gc` can prune it, and it may since have been superseded in turn -- its own `status` is what says so). */
@@ -727,13 +724,13 @@ function formatSection(title: string, facts: readonly Fact[], detail?: (fact: Fa
 /** The newest source excerpt for a pending fact, rendered the same way `mem show` renders one -- same `[stored_at] excerpt` shape, no extra escaping, since the excerpt is already screened and truncated at capture time (`buildScreenedExcerpt`). Null when the fact has no source row at all, which is the common case: `mem remember`/`mem suggest` never write one, so most pending facts have nothing to show here. One query per pending fact rather than a new batch lookup in storage.ts -- the pending bucket is already the size a human reviews by hand, so the extra API surface isn't earning its keep. */
 function formatPendingSourceLine(db: Database.Database, fact: Fact): string | null {
   const [newest] = listSourcesForFact(db, fact.id);
-  return newest === undefined ? null : `    source: [${newest.storedAt}] ${newest.excerpt}`;
+  return newest === undefined ? null : `    source: [${newest.storedAt}] ${escapeForTerminal(newest.excerpt)}`;
 }
 
 /** A line telling the reviewer why a pending fact came from a screened non-user source (src/injectionScreen.ts), or `null` when no hold was recorded. The audit detail names the shapes, never the matched text. */
 function formatPendingInjectionLine(db: Database.Database, fact: Fact): string | null {
   const held = listAuditLogForFact(db, fact.id).find((row) => row.event === INJECTION_HOLD_EVENT);
-  return held === undefined ? null : `    screened: ${held.detail}`;
+  return held === undefined ? null : `    screened: ${escapeForTerminal(held.detail)}`;
 }
 
 /** `null` for the common case (`sightings` is 0: never restated, or predates the column, which reads identically -- see `Fact.sightings`'s doc comment). A fact worth showing here is one a human reviewing the queue should weigh more heavily for having been said more than once; the count is display only, same non-gating contract as `formatPendingSourceLine` and `formatPendingContradictionLine` beside it. */
@@ -864,7 +861,7 @@ function formatImportOutcomeLine(outcome: ImportOutcome, dryRun = false): string
     case "dry_run":
       return `  would-import  ${where}  "${candidate.text}"`;
     case "imported":
-      return `  imported      ${where}  ${outcome.fact.id}  "${candidate.text}"${outcome.droppedHeldBy !== undefined ? `  (held_by ${outcome.droppedHeldBy} dropped: not in this store)` : ""}`;
+      return `  imported      ${where}  ${outcome.fact.id}  "${candidate.text}"${outcome.droppedHeldBy !== undefined ? `  (held_by ${outcome.droppedHeldBy} dropped: not in this store)` : ""}${outcome.untrusted !== undefined && outcome.untrusted.dropped.length > 0 ? `  (not kept: ${outcome.untrusted.dropped.join(", ")})` : ""}`;
     case "skipped_duplicate":
       return `  skipped (duplicate)  ${where}  "${candidate.text}"`;
     case "skipped_known":
@@ -901,7 +898,17 @@ function formatImportResult(
       : importedFacts.every((fact) => fact.status === "pending")
         ? "as pending (never auto-promoted -- confirm each via `mem review --promote <id>`)"
         : "preserving each fact's exported status (nothing was auto-promoted; `mem list` shows them)";
-  return [`imported ${imported} of ${result.outcomes.length} candidate fact(s) from ${result.filePath} ${disposition}:`, ...lines].join("\n");
+  // Rows a JSON restore did not trust (no tag from this install's `mem export`, no --trust): say how many of them the screen held, and that --trust exists, since a legacy or foreign export of the user's own carries no tag and every approved rule in it lands as derived.
+  const untrustedRows = result.outcomes.flatMap((outcome) => (outcome.status === "imported" && outcome.untrusted !== undefined ? [outcome] : []));
+  const heldRows = untrustedRows.filter((outcome) => outcome.fact.status === "pending" && outcome.untrusted?.requestedStatus !== "pending");
+  const trustNote =
+    untrustedRows.length === 0
+      ? []
+      : [
+          `${untrustedRows.length} of ${imported} imported row(s) carried no trust tag from this install and were treated as derived; ${heldRows.length} of them were held pending (\`mem review\`).`,
+          "If this file is your own export (from before trust tags or from another install), re-run with --trust to keep its source and status labels.",
+        ];
+  return [`imported ${imported} of ${result.outcomes.length} candidate fact(s) from ${result.filePath} ${disposition}:`, ...lines, ...trustNote].join("\n");
 }
 
 // ─────────────────────────────────────────────────────────────────────────── review ───────────────────────────────────────────────────────────────────────────
@@ -1498,6 +1505,7 @@ interface ImportCliOptions {
   readonly scope?: string;
   readonly kind?: string;
   readonly dryRun?: boolean;
+  readonly trust?: boolean;
   readonly path?: string;
   readonly capturedAt?: string;
 }
@@ -1726,12 +1734,14 @@ export function buildProgram(): Command {
           ...(options.why !== undefined ? { why: options.why } : {}),
           ...(options.path !== undefined ? { path: options.path } : {}),
         };
-        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds } = await withDb((db) =>
+        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds, heldForReview } = await withDb((db) =>
           captureExplicit(db, input)
         );
         const duplicateCount = supersededPendingDuplicateCount ?? 0;
         process.stdout.write(
-          promotedFromPending === true
+          heldForReview === true
+            ? `held ${factNounPhrase(fact.kind)} ${fact.id} for review (the injection screen held this text; run \`mem review\` to decide)\n`
+            : promotedFromPending === true
             ? duplicateCount > 0
               ? `remembered ${factNounPhrase(fact.kind)} ${fact.id} (resolved ${duplicateCount + 1} pending suggestions ` +
                   `for this sentence; promoted this one to active, superseded ${duplicateCount} duplicate` +
@@ -1826,9 +1836,15 @@ export function buildProgram(): Command {
           ...(options.subject !== undefined ? { subject: options.subject } : {}),
           ...(options.scope !== undefined ? { scope: parseFactScope(options.scope) } : {}),
         };
-        const { facts, embeddingMeta, supersededByIds } = await withDb((db) => {
+        const { facts, embeddingMeta, supersededByIds, trustFields } = await withDb((db) => {
           const listed = listFacts(db, filter);
+          // Created on first export. Each row is tagged under this install's key (src/exportTrust.ts) so a restore here keeps its source, status and approval; the key itself is never written to the export.
+          const trustKey = format === "json" ? loadExportTrustKey(db, true) : null;
           return {
+            trustFields:
+              trustKey === null
+                ? new Map<string, ReturnType<typeof trustFieldsFor>>()
+                : new Map(listed.map((fact) => [fact.id, trustFieldsFor(trustKey, fact, fact.source_type === "derived" && isApprovedByReview(db, fact.id) ? "review" : null)] as const)),
             facts: listed,
             embeddingMeta: getEmbeddingMeta(db) ?? null,
             // Computed only for superseded facts (findSupersedingFactId's SELECT is per-id, not free) and only here, once, rather than re-deriving it inside factToExportJson: the edge this carries forward is what lets `mem import --from-json` restore it without re-running contradiction resolution.
@@ -1847,7 +1863,7 @@ export function buildProgram(): Command {
           schemaVersion: JSON_EXPORT_SCHEMA_VERSION,
           exportedAt: new Date().toISOString(),
           embeddingMeta,
-          facts: facts.map((fact) => factToExportJson(fact, { supersededBy: supersededByIds.get(fact.id) ?? null })),
+          facts: facts.map((fact) => ({ ...factToExportJson(fact, { supersededBy: supersededByIds.get(fact.id) ?? null }), ...trustFields.get(fact.id) })),
         };
         process.stdout.write(`${formatJson(envelope)}\n`);
       })
@@ -1871,12 +1887,19 @@ export function buildProgram(): Command {
       "--from-md only: ISO 8601 timestamp to record as each imported fact's captured_at, instead of now -- a file's rules are usually older than the store reading them, and captured_at drives time-decay and contradiction precedence. For the file's last commit date: --captured-at \"$(git log -1 --format=%aI -- CLAUDE.md)\""
     )
     .option("--dry-run", "Report what would be imported without writing anything")
+    .option(
+      "--trust",
+      "--from-json only: keep every row's source_type, status, held_by and codified_by as the file states them. Without it, only a row tagged by this install's own `mem export` keeps them and any other row is treated as derived (an imperative preference lands pending). Use it for an export from before trust tags or from another install, once you know the file is yours"
+    )
     .action(
       guard(async (options: ImportCliOptions) => {
         const hasFromMd = options.fromMd !== undefined;
         const hasFromJson = options.fromJson !== undefined;
         if (hasFromMd === hasFromJson) {
           throw new UsageError("import requires exactly one of --from-md or --from-json");
+        }
+        if (options.trust === true && !hasFromJson) {
+          throw new UsageError("--trust applies to --from-json only");
         }
         validateScopePathPairing(options.scope, options.path);
         const dryRun = options.dryRun === true;
@@ -1887,7 +1910,7 @@ export function buildProgram(): Command {
           const jsonRoot = resolveRoot(options.root);
           const result = dryRun
             ? planImportFromJson({ path: fromJson, root: jsonRoot })
-            : await withDb((db) => importFromJson(db, { path: fromJson, root: jsonRoot }));
+            : await withDb((db) => importFromJson(db, { path: fromJson, root: jsonRoot, ...(options.trust === true ? { trust: true } : {}) }));
           // A dry run cannot see the store, so duplicate ids are the one refusal it cannot predict. Say so rather than let a clean plan imply the real import has nothing left to refuse.
           const duplicateNote =
             "note: duplicate-id conflicts are not checked in a dry run (that needs the store) -- they surface only on the real import.";

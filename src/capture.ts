@@ -18,6 +18,7 @@ import {
   incrementSightings,
   insertScreenedFact as storageInsertFact,
   insertSource,
+  isHeldByScreen,
   listSourcesForFact,
   normalizeFactText,
   reaffirmFact,
@@ -1137,6 +1138,8 @@ export interface CaptureResult {
   readonly narrowedIds?: readonly string[];
   /** True when the text matched a fact already bound to this root that was *not* `pending` -- `active`, `superseded`, anything -- so no row was filed and no sighting recorded. `fact` is the pre-existing row, untouched. Mutually exclusive with {@link sighted}: a `pending` match takes the sighting path, everything else lands here. See {@link captureSuggested}. */
   readonly alreadyKnown?: boolean;
+  /** True when the text matched a `pending` fact the injection screen held for its shape: `mem remember` neither promoted nor rewrote it, and `fact` is that row untouched. It waits in `mem review`. See {@link captureExplicit}. */
+  readonly heldForReview?: boolean;
 }
 
 function validateCommonInput(input: CaptureExplicitInput): { text: string; root: string } {
@@ -1419,6 +1422,10 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
 
     // No live fact to reaffirm -- but the same sentence may already be sitting in the review queue as one or more `pending` suggestions (`mem suggest`, or a JSON import, can file the identical sentence more than once; that non-dedup is a separate, deliberately untouched concern). Stating it explicitly answers the queue for this sentence, not just for one row of it: the earliest-suggested match is promoted to `active` -- the only place a `pending` fact turns `active` other than an explicit `mem review --promote`, since restating it *is* that explicit confirmation -- and every other matching pending duplicate is superseded through the same status machinery `mem review`/`mem consolidate` use, so each carries a proper `prior_status`, `status_changed_at`, and audit entry rather than being silently left stranded in the queue.
     const [primary, ...duplicates] = findReaffirmablePendingFacts(db, newFact);
+    if (primary !== undefined && isHeldByScreen(db, primary.id, { injectionShapedOnly: true })) {
+      // The screen held this row for its shape, not only for its source: restating it is not a review of it. Nothing is written, and the caller says it waits in `mem review`.
+      return { fact: primary, heldForReview: true };
+    }
     if (primary !== undefined) {
       const restated = restatementUpdates(newFact, primary);
       const refused = screenRestatement(db, primary, restated.updates, root);

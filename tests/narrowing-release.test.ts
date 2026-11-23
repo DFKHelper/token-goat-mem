@@ -307,7 +307,7 @@ describe("a hold survives export, import into a fresh store and an audit GC past
     try {
       vi.stubEnv("TOKEN_GOAT_MEM_HOME", fresh);
       withStore((db) => {
-        const result = importFromJson(db, { path: file, root: home });
+        const result = importFromJson(db, { path: file, root: home, trust: true });
         expect(JSON.stringify(result.outcomes)).not.toContain("skipped");
         db.prepare("UPDATE audit_log SET created_at = '2025-01-01T00:00:00.000Z'").run();
       });
