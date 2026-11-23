@@ -602,9 +602,11 @@ export function countFacts(db: Db, filter: FactFilter = {}): number {
   return row === undefined ? 0 : row.count;
 }
 
-/** The injection hold an edit earns, or null when the patch writes no screened field. */
-function editHoldFor(current: Fact, patch: FactUpdate): HoldReason | null {
-  if (patch.text === undefined && patch.subject === undefined && patch.value === undefined && patch.why === undefined) {
+/** The injection hold an edit earns, or null when the patch writes no screened field and does not move the fact into active or pinned. */
+export function editHoldFor(current: Fact, patch: FactUpdate): HoldReason | null {
+  const writesScreened = patch.text !== undefined || patch.subject !== undefined || patch.value !== undefined || patch.why !== undefined || patch.anchor !== undefined;
+  const activates = (patch.status === "active" || patch.status === "pinned") && current.status !== "active" && current.status !== "pinned";
+  if (!writesScreened && !activates) {
     return null;
   }
   return holdReasonFor({
@@ -614,6 +616,7 @@ function editHoldFor(current: Fact, patch: FactUpdate): HoldReason | null {
     subject: patch.subject === undefined ? current.subject : patch.subject,
     value: patch.value === undefined ? current.value : patch.value,
     why: patch.why === undefined ? current.why : patch.why,
+    anchor: patch.anchor === undefined ? current.anchor : patch.anchor,
   });
 }
 
@@ -622,8 +625,9 @@ export function updateFact(db: Db, id: string, requested: FactUpdate): Fact | un
   // Every edit path writes through here, so the injection screen runs here too (a non-user text edit is held).
   const current = getFactById(db, id);
   const hold = current === undefined ? null : editHoldFor(current, requested);
-  // A held edit leaves an active or pinned fact pending, as a held capture is stored.
-  const demote = hold !== null && (current?.status === "active" || current?.status === "pinned");
+  // A held edit leaves an active or pinned fact pending, as a held capture is stored; the status it lands on decides, so an explicit `active` cannot skip the screen.
+  const landing = requested.status ?? current?.status;
+  const demote = hold !== null && (landing === "active" || landing === "pinned");
   const patch: FactUpdate = demote ? { ...requested, status: "pending" } : requested;
   const sets: string[] = [];
   const params: unknown[] = [];

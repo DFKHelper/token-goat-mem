@@ -7,7 +7,7 @@ import {
   ambiguousIdError,
   assertPositiveFlag,
   DEFAULT_LIST_LIMIT,
-  formatJson,
+  formatJsonOrNull,
   guard,
   noSuchFactError,
   SHORT_ID_LENGTH,
@@ -90,7 +90,7 @@ export function registerLogCommand(program: Command): void {
         });
         const truncated = total > entries.length;
         if (options.json === true) {
-          process.stdout.write(`${formatJson({ entries, total, truncated })}\n`);
+          process.stdout.write(`${formatJsonOrNull({ entries, total, truncated })}\n`);
           return;
         }
         if (entries.length === 0) {

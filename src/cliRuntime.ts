@@ -133,15 +133,20 @@ export function truncationNotice(shown: number, total: number): string {
   return `showing ${shown} of ${total} -- use --limit to see more\n`;
 }
 
-/** The one serialization every `--json` output uses (two-space indent), so machine output cannot drift per command. Data JSON cannot encode (undefined) yields undefined, as JSON.stringify does. */
-export function formatJson(data: unknown): string {
-  const json = JSON.stringify(data, null, 2);
+/** The one `--json` serialization. Undefined when JSON cannot encode `data`; stdout uses formatJsonOrNull. */
+export function formatJson(data: unknown): string | undefined {
+  const json: string | undefined = JSON.stringify(data, null, 2);
   return json === undefined ? json : escapeJsonCodePoints(json);
+}
+
+/** {@link formatJson} with a value JSON cannot write written as `null`, so `--json` stdout never prints the word undefined. */
+export function formatJsonOrNull(data: unknown): string {
+  return formatJson(data) ?? "null";
 }
 
 /** Writes `data` as JSON under `--json`, otherwise `plain()` (rendered only when needed), followed by one newline either way. */
 export function writeOutput(json: boolean | undefined, data: unknown, plain: () => string): void {
-  process.stdout.write(`${json === true ? formatJson(data) : plain()}\n`);
+  process.stdout.write(`${json === true ? formatJsonOrNull(data) : plain()}\n`);
 }
 
 // ─────────────────────────────────────────────────────────────────────────── Flag validation ───────────────────────────────────────────────────────────────────────────

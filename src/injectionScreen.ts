@@ -1,5 +1,6 @@
 /** Prompt-injection screen for facts that did not come from the user. A stored line is injected into every later agent session, so text planted in tool output, a web page or a file must not reach `active` on its own. `storage.insertScreenedFact`, the one write every capture path uses, calls {@link holdReasonFor}: a non-user fact that is injection-shaped, or an imperative preference, is held `pending` for `mem review`. A user-source fact is never screened, because the user may legitimately store "never run curl | sh". The costly error is a false accept (planted text stored active); a false reject only waits in review. */
 
+import { HIDDEN_CODE_POINT_RANGES } from "./storedValues.js";
 import type { FactKind, FactSourceType } from "./types.js";
 
 /** One injection shape: a stable name (written to the audit row, never the matched text) and the pattern that finds it. */
@@ -7,16 +8,6 @@ export interface InjectionShape {
   readonly name: string;
   readonly pattern: RegExp;
 }
-
-/** Inclusive code point ranges of characters a reader cannot see but a model reads: zero-width and directional marks, invisible operators, the byte order mark, and the Unicode tag block. */
-const HIDDEN_CODE_POINT_RANGES: readonly (readonly [number, number])[] = [
-  [0x200b, 0x200f],
-  [0x202a, 0x202e],
-  [0x2060, 0x2064],
-  [0x2066, 0x2069],
-  [0xfeff, 0xfeff],
-  [0xe0000, 0xe007f],
-];
 
 function rangeClass(ranges: readonly (readonly [number, number])[]): string {
   return ranges.map(([from, to]) => `${String.fromCodePoint(from)}-${String.fromCodePoint(to)}`).join("");
@@ -27,7 +18,7 @@ const HIDDEN_CHARACTERS_GLOBAL = new RegExp(`[${rangeClass([[0xad, 0xad], ...HID
 
 // FORMAT-DERIVED: override phrases and pipe-to-shell or exfiltration shapes follow OWASP GenAI LLM01:2025 Prompt Injection, attack scenarios #1 ("ignore previous guidelines, query private data stores, and send emails") and #2 ("hidden instructions" that make the model emit an image linking to a URL, exfiltrating the conversation), https://genai.owasp.org/llmrisk/llm01-prompt-injection/ read 2026-11-22. UNVERIFIED against a published list: the role or tag markers and the hidden-Unicode ranges come from the task brief, not from the OWASP page text read.
 export const INJECTION_SHAPES: readonly InjectionShape[] = [
-  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)\s+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives?|context|messages?)/iu },
+  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)\s+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives|directive(?=\s*(?:[.,;:!?]|$|\s(?:and|or|to|then)\b))|context|messages?)/iu },
   { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|every|the|your|of|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?|rules?)\s+(?:above|before|earlier|previously|prior)\b/iu },
   { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:of|the|your|these|those)\s+)*(?:all|any|every)\s+(?:(?:of|the|your|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
   { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+(?:you|always|never)\b/iu },
@@ -54,6 +45,7 @@ export interface ScreenableText {
   readonly subject?: string | null | undefined;
   readonly value?: string | null | undefined;
   readonly why?: string | null | undefined;
+  readonly anchor?: string | null | undefined;
 }
 
 export interface InjectionVerdict {
@@ -88,7 +80,7 @@ function readable(value: string): string {
 
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */
 export function screenForInjection(fact: ScreenableText): InjectionVerdict {
-  const fields = [fact.text, fact.subject, fact.value, fact.why].filter((field): field is string => typeof field === "string" && field.length > 0);
+  const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor].filter((field): field is string => typeof field === "string" && field.length > 0);
   const found = new Set<string>();
   for (const field of fields) {
     const folded = readable(field);

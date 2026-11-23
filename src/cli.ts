@@ -50,7 +50,7 @@ import {
   exitCodeForError,
   extractErrorMessage,
   err,
-  formatJson,
+  formatJsonOrNull,
   guard,
   resolveIdArgOrThrow,
   resolveRoot,
@@ -165,11 +165,11 @@ import {
   isApprovedByReview,
   getEntityKeysByFact,
   getEntityOverlapForQuery,
+  editHoldFor,
   getEpoch,
   getFactById,
 
   getUsefulnessCounts,
-  isHeldByScreen,
   listEntityCounts,
   listFacts,
   listFactsNeedingEmbedding,
@@ -263,8 +263,11 @@ function describeEdit(before: Fact, after: Fact, patch: FactUpdate, allowlist: r
 /** The reversal payload `mem edit --undo` needs: a JSON object of only the fields `patch` actually touched, each mapped to the value `before` held for it. Scoped to the touched fields rather than every editable field on the fact so an edit that only ever set `--text` cannot be undone into clobbering a `--scope` no one asked to change back. */
 function buildEditPriorPayload(before: Fact, patch: FactUpdate, allowlist: readonly string[], screenContext: string): string {
   const prior: Partial<Record<EditableFactField, unknown>> = {};
+  // An edit that demotes an active or pinned fact also records its status, so undo restores the status the edit changed.
+  const demotes = editHoldFor(before, patch) !== null && (before.status === "active" || before.status === "pinned") && !("status" in patch);
+  const touched: FactUpdate = demotes ? { ...patch, status: before.status } : patch;
   for (const field of EDITABLE_FACT_FIELDS) {
-    if (field in patch) {
+    if (field in touched) {
       prior[field] = redactPriorValueIfSecret(field, before[field], allowlist, screenContext);
     }
   }
@@ -310,6 +313,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   }
   // The restored state is screened like a forward edit, so an allowlist entry removed since the edit, or context added to the fact since, is honoured before anything is written.
   screenMergedFactOrThrow(db, fact, patch, root, "edit_undo");
+  const createdHold = editHoldFor(fact, patch) !== null;
   const tx = db.transaction((): Fact => {
     const restored = updateFact(db, fact.id, patch);
     if (restored === undefined) {
@@ -325,7 +329,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   });
   // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
   tx.immediate();
-  if (isHeldByScreen(db, fact.id)) {
+  if (createdHold) {
     process.stdout.write(HELD_EDIT_NOTICE);
   }
   return fact.id;
@@ -1628,7 +1632,7 @@ async function runDream(db: Database.Database, options: DreamCliOptions): Promis
   const result = await dream(facts, config, options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {});
 
   if (options.json === true) {
-    return formatJson({
+    return formatJsonOrNull({
       model: result.model,
       endpoint: result.endpointLabel,
       factsSent: result.sent.length,
@@ -1888,7 +1892,7 @@ export function buildProgram(): Command {
           embeddingMeta,
           facts: facts.map((fact) => ({ ...factToExportJson(fact, { supersededBy: supersededByIds.get(fact.id) ?? null }), ...trustFields.get(fact.id) })),
         };
-        process.stdout.write(`${formatJson(envelope)}\n`);
+        process.stdout.write(`${formatJsonOrNull(envelope)}\n`);
       })
     );
 
@@ -2253,7 +2257,7 @@ export function buildProgram(): Command {
             total,
             truncated,
           };
-          process.stdout.write(`${formatJson(envelope)}\n`);
+          process.stdout.write(`${formatJsonOrNull(envelope)}\n`);
           return;
         }
         if (facts.length === 0) {
@@ -2334,7 +2338,7 @@ export function buildProgram(): Command {
                   }
                 : {}),
             };
-            return formatJson(envelope);
+            return formatJsonOrNull(envelope);
           }
           return formatFactDetail(fact, freshness, sources, edge, {
             history,
@@ -2605,6 +2609,7 @@ export function buildProgram(): Command {
           const allowlist = loadAllowlist(root);
           // The merged fact is the keyword context for the prior value too: a prior UUID that read as a plain identifier stops reading that way once the edit adds a credential word beside it.
           const priorScreenContext = mergedFactScreenContext(db, existing, patch);
+          const createdHold = editHoldFor(existing, patch) !== null;
           const tx = db.transaction((): Fact => {
             const fact = updateFact(db, existing.id, patch);
             if (fact === undefined) {
@@ -2625,7 +2630,7 @@ export function buildProgram(): Command {
             return fact;
           });
           // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
-          return { fact: tx.immediate(), held: isHeldByScreen(db, existing.id) };
+          return { fact: tx.immediate(), held: createdHold };
         });
         process.stdout.write(`edited ${updated.id}\n`);
         if (held) {

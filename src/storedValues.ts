@@ -51,21 +51,46 @@ export function checkPlainText(raw: string, max: number): Checked<string> {
     : { ok: false, reason: `a single-line value of at most ${max} characters with no control characters` };
 }
 
-// DEL and the C1 controls: JSON has no Cc test, so the JSON escaper needs them listed here.
-const DEL_AND_C1 = Array.from({ length: 0x9f - 0x7f + 1 }, (_, i) => 0x7f + i);
+/** The one hidden-code-point set; the terminal and JSON escapers and the injection screen all read it. */
+// DEL and C1, U+061C, zero-width and bidi marks, separators, invisible operators, BOM and the tag block.
+export const HIDDEN_CODE_POINT_RANGES: readonly (readonly [number, number])[] = [
+  [0x7f, 0x9f],
+  [0x61c, 0x61c],
+  [0x200b, 0x200f],
+  [0x2028, 0x202e],
+  [0x2060, 0x2064],
+  [0x2066, 0x2069],
+  [0xfeff, 0xfeff],
+  [0xe0000, 0xe007f],
+];
 
-/** Code points shown as escapes besides the Unicode `Cc` class: DEL and C1 (listed for the JSON escaper), the line and paragraph separators, and the bidirectional controls that reorder what a terminal shows. */
-export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set([...DEL_AND_C1, 0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+/** Every code point in HIDDEN_CODE_POINT_RANGES, expanded. */
+export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set(
+  HIDDEN_CODE_POINT_RANGES.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i))
+);
 
 /** Backslash, built from its code point so no escape sequence has to be written in this file. */
 const BACKSLASH = String.fromCharCode(92);
 
-/** Matches any member of HIDDEN_CODE_POINTS, written as a single character class built from the set. */
-const HIDDEN_CHARACTER_PATTERN = new RegExp(`[${[...HIDDEN_CODE_POINTS].map((code) => `${BACKSLASH}u${code.toString(16).padStart(4, "0")}`).join("")}]`, "gu");
+/** Matches any hidden code point as one character class built from the ranges, with braced escapes for all of them. */
+const HIDDEN_CHARACTER_PATTERN = new RegExp(
+  `[${HIDDEN_CODE_POINT_RANGES.map(([from, to]) => `${BACKSLASH}u{${from.toString(16)}}-${BACKSLASH}u{${to.toString(16)}}`).join("")}]`,
+  "gu"
+);
 
-/** JSON text with each HIDDEN_CODE_POINTS character written as a JSON unicode escape. JSON leaves them raw, and a terminal or a consumer that splits lines on U+2028 and U+2029 acts on them; every JSON reader decodes the escape to the same string. Text without them is returned unchanged. */
+/** One code point as JSON unicode escapes; an astral code point becomes a UTF-16 surrogate pair, the only form JSON allows. */
+function jsonEscape(code: number): string {
+  const unit = (value: number): string => `${BACKSLASH}u${value.toString(16).padStart(4, "0")}`;
+  if (code <= 0xffff) {
+    return unit(code);
+  }
+  const offset = code - 0x10000;
+  return unit(0xd800 + (offset >> 10)) + unit(0xdc00 + (offset & 0x3ff));
+}
+
+/** JSON text with each hidden code point written as a JSON unicode escape. JSON leaves them raw, and a terminal or a consumer that splits lines on U+2028 and U+2029 acts on them; every JSON reader decodes the escape to the same string. Text without them is returned unchanged. */
 export function escapeJsonCodePoints(json: string): string {
-  return json.replace(HIDDEN_CHARACTER_PATTERN, (char) => `${BACKSLASH}u${(char.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);
+  return json.replace(HIDDEN_CHARACTER_PATTERN, (char) => jsonEscape(char.codePointAt(0) ?? 0));
 }
 
 /** `text` with every control, separator and bidi character written as a visible escape (backslash-x and two hex digits, or backslash-u and four), so a stored value cannot move the cursor, recolor the screen, hide text or reorder it in a terminal. Text without such characters is returned unchanged. */
@@ -77,8 +102,10 @@ export function escapeForTerminal(text: string): string {
       out += char;
     } else if (code <= 0xff) {
       out += `${BACKSLASH}x${code.toString(16).padStart(2, "0")}`;
-    } else {
+    } else if (code <= 0xffff) {
       out += `${BACKSLASH}u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += `${BACKSLASH}u{${code.toString(16)}}`;
     }
   }
   return out;
