@@ -9,6 +9,7 @@ import { isBoundToRoot } from "./projectIdentity.js";
 import { findRelatedFacts } from "./related.js";
 import { fileTranscriptSuggestions, transcriptSourceRefPrefix } from "./sessionCapture.js";
 import { getFactById, listFacts } from "./storage.js";
+import { escapeForTerminal } from "./storedValues.js";
 import type { Fact } from "./types.js";
 
 /** Related facts listed per suggestion: enough to spot the one to update, few enough to read at a stop. */
@@ -28,7 +29,7 @@ interface ReflectCliOptions {
 }
 
 function factLine(fact: Fact): string {
-  return `${shortFactId(fact.id)} [${fact.kind}] ${fact.text}`;
+  return `${shortFactId(fact.id)} [${fact.kind}] ${escapeForTerminal(fact.text)}`;
 }
 
 /** The worklist text: a heading, the resolutions once, then each suggestion with its related live facts indented under it. Pending neighbours are left out -- they are on the worklist themselves. */

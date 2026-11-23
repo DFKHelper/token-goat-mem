@@ -2933,8 +2933,8 @@ export function buildProgram(): Command {
             [
               `fact: ${fact}`,
               // "none" rather than an empty line: a fact whose text names no identifier legitimately has no entities, and a blank value reads as a failed lookup instead of an answer.
-              `entities: ${entities.length > 0 ? entities.join(", ") : "none"}`,
-              `topics: ${topics.length > 0 ? topics.join(", ") : "none"}`,
+              `entities: ${entities.length > 0 ? entities.map((term) => escapeForTerminal(term)).join(", ") : "none"}`,
+              `topics: ${topics.length > 0 ? topics.map((term) => escapeForTerminal(term)).join(", ") : "none"}`,
               ...(terms.length === 0 ? ["note: no terms stored yet -- run `mem facets` to backfill"] : []),
             ].join("\n")
           );
@@ -2944,7 +2944,7 @@ export function buildProgram(): Command {
         if (options.listEntities === true) {
           const entities = await withDb((db) => listEntityCounts(db));
           writeOutput(options.json, entities.map(({ term, facts }) => ({ term, facts })), () =>
-            entities.length === 0 ? "no entities extracted yet" : entities.map((entity) => `${String(entity.facts).padStart(5, " ")}  ${entity.term}`).join("\n")
+            entities.length === 0 ? "no entities extracted yet" : entities.map((entity) => `${String(entity.facts).padStart(5, " ")}  ${escapeForTerminal(entity.term)}`).join("\n")
           );
           return;
         }
