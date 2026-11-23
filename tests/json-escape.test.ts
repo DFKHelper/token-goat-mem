@@ -1,4 +1,4 @@
-/** Provenance: HAND-DERIVED. The code points are U+2028, U+2029, U+202A to U+202E and U+2066 to U+2069, taken from the Unicode line-separator and bidirectional-control definitions, not from the escaping code under test. */
+/** Provenance: HAND-DERIVED. The code points are U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, the bidirectional controls of UAX #9 (Unicode Bidirectional Algorithm, Unicode 17.0), and U+2028 and U+2029, the line and paragraph separators of the Unicode Character Database (Unicode 17.0). Taken from those definitions, not from the escaping code under test. */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { formatJson } from "../src/cliRuntime.js";
 import { extractRememberedId, runCli } from "./support/cli.js";
 
-const UNSAFE_CODE_POINTS: readonly number[] = [0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
+const UNSAFE_CODE_POINTS: readonly number[] = [0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
 
 const BACKSLASH = String.fromCharCode(92);
 
@@ -37,6 +37,10 @@ describe("formatJson escapes code points JSON leaves raw", () => {
 
   it("returns an empty string value unchanged", () => {
     expect(formatJson("")).toBe(JSON.stringify("", null, 2));
+  });
+
+  it("returns undefined for a value JSON cannot encode", () => {
+    expect(formatJson(undefined)).toBeUndefined();
   });
 
   it("leaves plain ASCII byte for byte unchanged", () => {

@@ -52,14 +52,17 @@ export function checkPlainText(raw: string, max: number): Checked<string> {
 }
 
 /** Code points shown as escapes besides the Unicode `Cc` class (C0 and C1 controls): the line and paragraph separators and the bidirectional controls that reorder what a terminal shows. */
-const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set([0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set([0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
 
 /** Backslash, built from its code point so no escape sequence has to be written in this file. */
 const BACKSLASH = String.fromCharCode(92);
 
-/** JSON text with U+2028 and U+2029 written as backslash-u escapes. JSON leaves them raw, and a consumer that splits lines on them would cut a TGMEM display string in two; every JSON reader decodes the escape to the same string. Text without them is returned unchanged. */
-export function escapeLineSeparators(json: string): string {
-  return json.split(String.fromCharCode(0x2028)).join(`${BACKSLASH}u2028`).split(String.fromCharCode(0x2029)).join(`${BACKSLASH}u2029`);
+/** Matches any member of HIDDEN_CODE_POINTS, written as a single character class built from the set. */
+const HIDDEN_CHARACTER_PATTERN = new RegExp(`[${[...HIDDEN_CODE_POINTS].map((code) => `${BACKSLASH}u${code.toString(16).padStart(4, "0")}`).join("")}]`, "gu");
+
+/** JSON text with each HIDDEN_CODE_POINTS character written as a JSON unicode escape. JSON leaves them raw, and a terminal or a consumer that splits lines on U+2028 and U+2029 acts on them; every JSON reader decodes the escape to the same string. Text without them is returned unchanged. */
+export function escapeJsonCodePoints(json: string): string {
+  return json.replace(HIDDEN_CHARACTER_PATTERN, (char) => `${BACKSLASH}u${(char.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);
 }
 
 /** `text` with every control, separator and bidi character written as a visible escape (backslash-x and two hex digits, or backslash-u and four), so a stored value cannot move the cursor, recolor the screen, hide text or reorder it in a terminal. Text without such characters is returned unchanged. */

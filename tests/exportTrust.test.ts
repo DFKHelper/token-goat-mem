@@ -11,7 +11,7 @@ import { importFromJson } from "../src/exportImport.js";
 import { loadExportTrustKey, trustFieldsFor } from "../src/exportTrust.js";
 import { buildHintFormat } from "../src/integration-seam.js";
 import { getFactById, getHeldInCounts, insertScreenedFact, isHeldByScreen, reinstatementStatus, setFactStatus } from "../src/storage.js";
-import { escapeForTerminal, escapeLineSeparators } from "../src/storedValues.js";
+import { escapeForTerminal, escapeJsonCodePoints } from "../src/storedValues.js";
 import { openTemplateStore } from "./support/templateStore.js";
 
 /** Far above any runner's wall time, so the soft retrieval budget never truncates a result under test. */
@@ -221,12 +221,12 @@ describe("terminal and TGMEM/2 escaping", () => {
     const ls = String.fromCharCode(0x2028);
     const ps = String.fromCharCode(0x2029);
     const json = JSON.stringify(`a${ls}b${ps}c`);
-    const out = escapeLineSeparators(json);
+    const out = escapeJsonCodePoints(json);
     expect(out).not.toContain(ls);
     expect(out).not.toContain(ps);
     expect(out).toContain("\\u2028");
     expect(out).toContain("\\u2029");
-    expect(escapeLineSeparators(JSON.stringify("ordinary"))).toBe(JSON.stringify("ordinary"));
+    expect(escapeJsonCodePoints(JSON.stringify("ordinary"))).toBe(JSON.stringify("ordinary"));
   });
 
   it("emits no raw line separator in a TGMEM/2 line", async () => {
@@ -239,5 +239,17 @@ describe("terminal and TGMEM/2 escaping", () => {
     expect(line, `no line for ${stored.id}: ${result.lines.join(" | ")}`).toBeDefined();
     expect(line).not.toContain(ls);
     expect(line).toContain("\\u2028");
+  });
+
+  it("emits no raw bidi control in a TGMEM/2 line", async () => {
+    const rlo = String.fromCharCode(0x202e);
+    const stored = insertScreenedFact(db, { text: `Prefer short${rlo}names.`, kind: "preference", scope: "global", source_type: "user", status: "active" });
+    db.close();
+    const result = await buildHintFormat({ retrievalBudgetMs: NO_TRUNCATION_BUDGET_MS, root: base, dbPath: join(base, "mem.db"), protocolVersion: 2 });
+    db = openDb(join(base, "mem.db"));
+    const line = result.lines.find((candidate) => candidate.includes(`id=${stored.id} `));
+    expect(line, `no line for ${stored.id}: ${result.lines.join(" | ")}`).toBeDefined();
+    expect(line).not.toContain(rlo);
+    expect(line).toContain("\\u202e");
   });
 });

@@ -28,7 +28,7 @@ import { planEmbeddingRanking } from "./embeddings.js";
 import type { HookOutcomeKind } from "./hookOutcomes.js";
 import { isInsideOrEqual, normalizePath } from "./pathUtils.js";
 import { identityMatches } from "./projectIdentity.js";
-import { escapeLineSeparators } from "./storedValues.js";
+import { escapeJsonCodePoints } from "./storedValues.js";
 import { anchorRootsFor, compareFactIds, retrieve, DEFAULT_EMBEDDING_TIMEOUT_MS, type EmbeddingBackend, type RetrievedFact } from "./retrieval.js";
 import type { Fact, FactKind } from "./types.js";
 
@@ -662,7 +662,7 @@ function wireSafeOnly(results: readonly RetrievedFact[]): RetrievedFact[] {
 function formatLine(result: RetrievedFact): string {
   const tag = PROTOCOL_KIND_TAG[result.fact.kind];
   // JSON.stringify both quotes and escapes the display string, guaranteeing the emitted line is machine-parseable (design plan Section 4: "A malformed individual line is dropped and logged" on the consumer side -- this producer never hands out a line that could become malformed).
-  return `${tag}  fresh=${verdictLabel(result.freshness)}  id=${result.fact.id}  display=${escapeLineSeparators(JSON.stringify(result.display))}`;
+  return `${tag}  fresh=${verdictLabel(result.freshness)}  id=${result.fact.id}  display=${escapeJsonCodePoints(JSON.stringify(result.display))}`;
 }
 
 function verdictLabel(verdict: AnchorVerdict): AnchorVerdict {

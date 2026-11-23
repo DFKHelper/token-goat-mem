@@ -9,6 +9,7 @@ import { DreamConfigError } from "./dream.js";
 import { JsonImportError } from "./exportImport.js";
 import { MarkdownImportError } from "./import.js";
 import { openStorage, resolveFactIdOrPrefix } from "./storage.js";
+import { escapeJsonCodePoints } from "./storedValues.js";
 import type { Fact } from "./types.js";
 import { WiringConflictError, WiringUserUnsupportedError } from "./wiring.js";
 
@@ -132,22 +133,10 @@ export function truncationNotice(shown: number, total: number): string {
   return `showing ${shown} of ${total} -- use --limit to see more\n`;
 }
 
-/** Line and paragraph separators and bidi controls, which JSON leaves raw and a terminal acts on. */
-const JSON_UNSAFE_CODE_POINTS: ReadonlySet<number> = new Set([0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
-
-/** `json` with each such character written as a JSON unicode escape, which parses to the same string. */
-export function escapeUnsafeJsonCodePoints(json: string): string {
-  let out = "";
-  for (const char of json) {
-    const code = char.codePointAt(0) ?? 0;
-    out += JSON_UNSAFE_CODE_POINTS.has(code) ? `\\u${code.toString(16).padStart(4, "0")}` : char;
-  }
-  return out;
-}
-
-/** The one serialization every `--json` output uses (two-space indent), so machine output cannot drift per command. */
+/** The one serialization every `--json` output uses (two-space indent), so machine output cannot drift per command. Data JSON cannot encode (undefined) yields undefined, as JSON.stringify does. */
 export function formatJson(data: unknown): string {
-  return escapeUnsafeJsonCodePoints(JSON.stringify(data, null, 2));
+  const json = JSON.stringify(data, null, 2);
+  return json === undefined ? json : escapeJsonCodePoints(json);
 }
 
 /** Writes `data` as JSON under `--json`, otherwise `plain()` (rendered only when needed), followed by one newline either way. */

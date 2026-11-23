@@ -2196,7 +2196,7 @@ export function buildProgram(): Command {
           process.stdout.write("note: query matched no fact text -- showing most recent instead\n");
         }
         for (const result of ordered) {
-          process.stdout.write(`${shortFactId(result.fact.id)}  ${result.display}\n`);
+          process.stdout.write(`${shortFactId(result.fact.id)}  ${escapeForTerminal(result.display)}\n`);
         }
         if (hintStyle !== "terse") {
           // The review clause only when something on screen actually needs resolving. Unlike the wire path, plain recall *shows* withheld facts (annotated), so the trigger is their presence in the output rather than a count of what was dropped -- but printing the CTA on every call regardless was the same defect: advice that is always on is not a signal, and a reader learns to skip the line exactly where it would have mattered.
