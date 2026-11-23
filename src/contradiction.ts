@@ -1,6 +1,7 @@
 /** Deterministic subject+value contradiction detection (design plan P4, Section 6, review S5/S8). No embeddings, no NLP/NLI. Two facts with the same `subject` and `scope` but different `value` are a contradiction. Resolution is deterministic: - prefer higher provenance (user > derived), then newer `captured_at`; - the loser is marked `superseded` (kept for audit, not surfaced); - if precedence is genuinely tied (same provenance rank AND same `captured_at`), the entire subject+scope group is ambiguous and every fact in it is marked `contested` — withheld from ground truth entirely, left for a human to resolve via `mem review` (P4). Free-text facts without a `subject`/`value` key are not evaluated here (deferred per Section 5 / Open Question 2). `pending` and already-`superseded` facts do not participate: only `active` and `pinned` facts are live enough to contradict one another (pins are not exempt from this — S8). */
 
 import { SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
+import { injectionHoldFor } from "./injectionScreen.js";
 import { isInsideOrEqual, normalizePath } from "./pathUtils.js";
 import { normalizeValue } from "./storage.js";
 import type { Fact, FactScope, FactStatus } from "./types.js";
@@ -42,7 +43,9 @@ export function holderCounts(holder: Fact | undefined, usable: (holder: Fact) =>
 export function releaseLapsedHoldsIn(facts: readonly Fact[], usable: (holder: Fact) => boolean): Fact[] {
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
   return facts.map((fact) =>
-    isNarrowingHold(fact) && !holderCounts(byId.get(fact.held_by as string), usable) ? { ...fact, status: reinstatedStatus(fact), held_by: null } : fact
+    isNarrowingHold(fact) && !holderCounts(byId.get(fact.held_by as string), usable)
+      ? { ...fact, status: injectionHoldFor(fact) === null ? reinstatedStatus(fact) : "pending", held_by: null }
+      : fact
   );
 }
 

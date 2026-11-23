@@ -7,6 +7,7 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot, parseValidUntilDeadline } from "./anchors.js";
 import { parseStrictIsoTimestamp } from "./timeUtils.js";
 import { insertAuditLog, listAuditLogForFact, STAMPED_REF_DETAIL_MARKER, SUPERSEDED_AS_DUPLICATE_PREFIX } from "./db.js";
+import { injectionHoldFor, INJECTION_HOLD_EVENT } from "./injectionScreen.js";
 import { applyNarrowingForCapture } from "./narrowing.js";
 import { resolveProjectIdentity } from "./projectIdentity.js";
 import { isBoundToRoot } from "./projectIdentity.js";
@@ -1407,6 +1408,16 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refused.length > 0) {
         return refused;
       }
+      // Restating writes why or anchor onto a live row: an injection-shaped result holds an active or pinned row pending, with the audit row a held capture writes, and nothing else is written.
+      const restatedHold = injectionHoldFor({ ...existing, why: restated.updates.why ?? existing.why, anchor: restated.updates.anchor ?? existing.anchor });
+      if (restatedHold !== null && (existing.status === "active" || existing.status === "pinned")) {
+        const held = setFactStatus(db, existing.id, "pending");
+        if (held === undefined) {
+          throw new CaptureValidationError(`fact ${existing.id} vanished while being held`);
+        }
+        insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: held.id, detail: `held pending instead of ${existing.status}: ${restatedHold.reason}` });
+        return { fact: held, heldForReview: true };
+      }
       const refreshed = reaffirmFact(db, existing.id, new Date(), restated.updates);
       if (refreshed === undefined) {
         throw new CaptureValidationError(`fact ${existing.id} vanished while being reaffirmed`);
@@ -1431,6 +1442,10 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       const refused = screenRestatement(db, primary, restated.updates, root);
       if (refused.length > 0) {
         return refused;
+      }
+      // Promoting the pending row would make its restated why or anchor active: an injection-shaped result leaves it waiting in `mem review`, with nothing written.
+      if (injectionHoldFor({ ...primary, why: restated.updates.why ?? primary.why, anchor: restated.updates.anchor ?? primary.anchor }) !== null) {
+        return { fact: primary, heldForReview: true };
       }
       // Explicit capture is always source_type "user"; a promoted suggestion was filed as "derived" and would otherwise lose contradiction precedence to an older user fact.
       const refreshed = reaffirmFact(db, primary.id, new Date(), { ...restated.updates, sourceType: "user" });

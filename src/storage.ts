@@ -8,7 +8,7 @@ import { getEpoch, writeEpoch } from "./epoch.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import { extractFacets, normalizeTermKey, type FactFacets } from "./facets.js";
 import { hashFactText, normalizeFactText } from "./factText.js";
-import { holdReasonFor, INJECTION_HOLD_EVENT, type HoldReason } from "./injectionScreen.js";
+import { holdReasonFor, injectionHoldFor, INJECTION_HOLD_EVENT, type HoldReason, uncoveredFieldHold } from "./injectionScreen.js";
 import { normalizePath } from "./pathUtils.js";
 import { runMigrations } from "./migrations.js";
 import type { Fact, FactFilter, FactLink, FactUpdate, NewFact, NewSource, Source, FactStatus } from "./types.js";
@@ -414,9 +414,9 @@ export function insertFact(db: Db, fact: NewFact): Fact {
   return rowToFact(row);
 }
 
-/** What the screen does to `fact` on insert: the hold reason (or `null`), the status asked for, and whether the status is pushed to `pending`. Shared with `mem import --dry-run` so its report cannot drift from the write. An approved row skips the screen: a person already released it in `mem review`, and a verified export (src/exportTrust.ts) says so. */
+/** What the screen does to `fact` on insert: the hold reason (or `null`), the status asked for, and whether the status is pushed to `pending`. Shared with `mem import --dry-run` so its report cannot drift from the write. An approved row is screened only on the fields its trust tag does not cover (`why`, `anchor`): a person already released the text in `mem review`, and a verified export (src/exportTrust.ts) says so. */
 export function screenOnInsert(fact: NewFact, approvedByReview: boolean): { readonly hold: HoldReason | null; readonly requested: FactStatus; readonly heldBack: boolean } {
-  const hold = approvedByReview ? null : holdReasonFor(fact);
+  const hold = approvedByReview ? uncoveredFieldHold(fact) : holdReasonFor(fact);
   const requested = fact.status ?? "active";
   return { hold, requested, heldBack: hold !== null && (requested === "active" || requested === "pinned") };
 }
@@ -430,7 +430,7 @@ export function insertScreenedFact(db: Db, fact: NewFact, options: { readonly ap
       // The reason names the shapes, never the matched text.
       insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${heldBack ? `held pending instead of ${requested}` : `stored ${stored.status}`}: ${hold.reason}` });
     }
-    if (options.approvedByReview === true) {
+    if (options.approvedByReview === true && !heldBack) {
       insertAuditLog(db, { event: "review_promote", factId: stored.id, detail: "approval restored from a verified export: approved by review" });
     }
     return stored;
@@ -470,7 +470,20 @@ export function isApprovedByReview(db: Db, factId: string): boolean {
 
 /** The status a reinstatement (a narrowing release, a contradiction reinstatement) may give `factId`: `pending` instead of `active` or `pinned` while the injection screen still holds it, so no automatic path lifts a held row into circulation. Any other status passes through. */
 export function reinstatementStatus(db: Db, factId: string, status: FactStatus): FactStatus {
-  return (status === "active" || status === "pinned") && isHeldByScreen(db, factId) ? "pending" : status;
+  if (status !== "active" && status !== "pinned") {
+    return status;
+  }
+  if (isHeldByScreen(db, factId)) {
+    return "pending";
+  }
+  // A row the screen never saw (stored before it existed, or written raw) is screened on its text now, and a hit holds it with the audit row a held capture writes.
+  const fact = getFactById(db, factId);
+  const hold = fact === undefined ? null : injectionHoldFor(fact);
+  if (hold === null) {
+    return status;
+  }
+  insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId, detail: `held pending instead of ${status}: ${hold.reason}` });
+  return "pending";
 }
 
 /** Every stored fact whose text normalizes the same as `text` -- a single-text-lookup: "does a fact with this normalized text already exist?", asked once per candidate rather than indexing the whole store, for a caller that only ever looks up a handful of candidates against one that may hold many more facts than that. Feeds `mem scan-session`'s cross-scan idempotency guard: the Stop hook fires at the end of every assistant turn, so the same sentence is re-extracted for the rest of the session, and matching on text rather than a session marker is what keeps a *rejected* candidate rejected -- a rejected fact is still in the store as `superseded`, so re-filing it would resurrect a decision the user already made. Narrows via `idx_facts_text_hash` first, then re-checks `normalizeFactText` equality in JS on the (small) candidate set -- a `text_hash` collision must never be treated as a text match on its own, and SQL `LOWER()` folds ASCII only, so a clause built on it can miss a stored row outright when the two sides disagree on the case of a non-ASCII letter ("Émacs" stored, "émacs" queried). */
@@ -757,6 +770,11 @@ export function updateFact(db: Db, id: string, requested: FactUpdate): Fact | un
 /** Sets or clears `held_by` on its own, for the one caller that restores a hold without changing status: a JSON import checking the hold's newer fact against the store it landed in. Every other hold write goes through `setFactStatus`, which keeps the hold in step with the status. */
 export function setFactHeldBy(db: Db, id: string, heldBy: string | null): void {
   db.prepare("UPDATE facts SET held_by = ? WHERE id = ?").run(heldBy, id);
+}
+
+/** Sets `status_changed_at` on its own, for `mem edit --undo`: an undo of a status-changing edit puts back the timestamp that edit recorded, after `updateFact` has stamped now. */
+export function setFactStatusChangedAt(db: Db, id: string, statusChangedAt: string | null): void {
+  db.prepare("UPDATE facts SET status_changed_at = ? WHERE id = ?").run(statusChangedAt, id);
 }
 
 /** Statuses a fact returns to circulation in. Writing one of them lifts any narrowing hold (`Fact.held_by`): a hold only describes a fact that is still `contested`, or `superseded` by a rejection `mem review --undo` can reverse, so leaving it on an active, pinned or pending fact would re-apply a stale hold the next time that fact is contested. */

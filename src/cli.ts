@@ -185,6 +185,7 @@ import {
   prefetchAnchorCache,
   replaceFactTerms,
   setEmbeddingMeta,
+  setFactStatusChangedAt,
   updateFact,
   upsertFactLink,
 } from "./storage.js";
@@ -265,7 +266,7 @@ function describeEdit(before: Fact, after: Fact, patch: FactUpdate, allowlist: r
 /** The reversal payload `mem edit --undo` needs: a JSON object of only the fields `patch` actually touched, each mapped to the value `before` held for it. Scoped to the touched fields rather than every editable field on the fact so an edit that only ever set `--text` cannot be undone into clobbering a `--scope` no one asked to change back. */
 function buildEditPriorPayload(before: Fact, patch: FactUpdate, allowlist: readonly string[], screenContext: string): string {
   // Marks a row this code wrote, so undo can tell a legacy row (no status recorded) from a non-status edit that never needed one.
-  const prior: Partial<Record<EditableFactField, unknown>> & { statusTracked?: true } = { statusTracked: true };
+  const prior: Partial<Record<EditableFactField, unknown>> & { statusTracked?: true; statusChangedAt?: string | null } = { statusTracked: true };
   // An edit that demotes an active or pinned fact also records its status, so undo restores the status the edit changed.
   const demotes = editHoldFor(before, patch) !== null && (before.status === "active" || before.status === "pinned") && !("status" in patch);
   const touched: FactUpdate = demotes ? { ...patch, status: before.status } : patch;
@@ -273,6 +274,10 @@ function buildEditPriorPayload(before: Fact, patch: FactUpdate, allowlist: reado
     if (field in touched) {
       prior[field] = redactPriorValueIfSecret(field, before[field], allowlist, screenContext);
     }
+  }
+  // The status_changed_at a status write overwrites: undo puts it back. A legacy row has no such key and keeps the stamp undo writes.
+  if ("status" in touched) {
+    prior.statusChangedAt = before.status_changed_at ?? null;
   }
   return JSON.stringify(prior);
 }
@@ -303,7 +308,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   if (last.priorJson === undefined) {
     throw new UsageError(`fact ${fact.id}'s last edit has no recoverable prior value recorded -- nothing to undo`);
   }
-  const { statusTracked, ...patch } = JSON.parse(last.priorJson) as FactUpdate & { statusTracked?: true };
+  const { statusTracked, statusChangedAt, ...patch } = JSON.parse(last.priorJson) as FactUpdate & { statusTracked?: true; statusChangedAt?: string | null };
   // A prior value that tripped secret screening was never stored -- the marker was stored in its place. Restoring it would write "[redacted: possible secret -- ...]" in as the fact's text and report success, which is worse than refusing: the original is gone either way, but a refusal says so. The fact's current value is untouched and still settable by hand with `mem edit`.
   const redactedFields = Object.entries(patch)
     .filter(([, value]) => typeof value === "string" && value.startsWith(REDACTED_PRIOR_VALUE_PREFIX))
@@ -319,6 +324,9 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   const createdHold = newEditHoldFor(fact, patch) !== null;
   const tx = db.transaction((): Fact => {
     const restored = updateFact(db, fact.id, patch);
+    if (statusChangedAt !== undefined) {
+      setFactStatusChangedAt(db, fact.id, statusChangedAt);
+    }
     if (restored === undefined) {
       throw new UsageError(`no such fact: ${fact.id}`);
     }

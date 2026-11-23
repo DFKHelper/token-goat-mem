@@ -126,3 +126,14 @@ export function holdReasonFor(fact: ScreenableText): HoldReason | null {
   }
   return verdict.imperative ? { reason: `imperative ${fact.kind} from a ${fact.source_type} source needs a user source`, injectionShaped: false } : null;
 }
+
+/** The hold an automated path gives a live non-user fact whose text is `fact`: the injection-shaped verdict only, or `null`. The imperative rule stays an insert-time hold (`holdReasonFor`). A user-source fact is never held. Shared by the read-time lapsed-hold release, the reinstatements and the restatement path, so each lifts or rewrites a row by the same test. */
+export function injectionHoldFor(fact: ScreenableText): HoldReason | null {
+  const hold = holdReasonFor(fact);
+  return hold?.injectionShaped === true ? hold : null;
+}
+
+/** The hold an approved import earns on the fields its trust tag does not cover (`why` and `anchor`; the tag covers text, subject and value). The screen runs on those two alone, with an empty text, so an approved row whose why is injection-shaped is held like any other. */
+export function uncoveredFieldHold(fact: ScreenableText): HoldReason | null {
+  return holdReasonFor({ text: "", kind: fact.kind, source_type: fact.source_type, why: fact.why, anchor: fact.anchor });
+}
