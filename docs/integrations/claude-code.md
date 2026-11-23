@@ -162,6 +162,8 @@ of staying caveated forever, e.g. `--anchor "file-exists pnpm-lock.yaml"`.
 Predicates: file-exists, file-absent, file-newer-than, file-contains, file-not-contains, glob-exists,
 git-branch-is, git-tracked, package-version, valid-until, newest-of.
 The anchor path must stay inside --root (no "..", no absolute path).
+Pass `--host claude-code` on `mem remember` and `mem suggest` so the row
+records which tool captured it.
 
 When a fact you recalled actually informed the work, mark it: a recall's
 footer line carries a `mem used ... --session-id ...` invocation naming every

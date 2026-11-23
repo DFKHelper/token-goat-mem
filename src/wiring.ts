@@ -1928,6 +1928,17 @@ function uninstallKeybindings(current: string | undefined, path: string, owner: 
 
 // ─────────────────────────────────────────────────────────────────────────── Tool definitions ───────────────────────────────────────────────────────────────────────────
 
+export const TOOL_NAMES = [
+  "claude-code",
+  "codex",
+  "copilot-cli",
+  "copilot-vscode",
+  "copilot-visual-studio",
+  "copilot-jetbrains",
+  "opencode",
+] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
 const CLAUDE_CODE_CLAUDE_MD_BODY = `## Memory
 
 This machine has token-goat-mem installed. Do not wait to be asked to run
@@ -1943,6 +1954,8 @@ of staying caveated forever, e.g. \`--anchor "file-exists pnpm-lock.yaml"\`.
 Predicates: file-exists, file-absent, file-newer-than, file-contains, file-not-contains, glob-exists,
 git-branch-is, git-tracked, package-version, valid-until, newest-of.
 The anchor path must stay inside --root (no "..", no absolute path).
+Pass \`--host claude-code\` on \`mem remember\` and \`mem suggest\` so the row
+records which tool captured it.
 
 When a fact you recalled actually informed the work, mark it: a recall's
 footer line carries a \`mem used ... --session-id ...\` invocation naming every
@@ -1973,7 +1986,11 @@ token-goat-mem is installed (\`mem\` on PATH).
   \`--anchor "file-exists pnpm-lock.yaml"\`. Predicates: file-exists,
   file-absent, file-newer-than, file-contains, file-not-contains, glob-exists,
   git-branch-is, git-tracked, package-version, valid-until, newest-of. The
-  anchor path must stay inside --root (no "..", no absolute path).`;
+  anchor path must stay inside --root (no "..", no absolute path).
+- Pass your own host name on \`mem remember\` and \`mem suggest\` so the row
+  records which tool captured it: \`--host <name>\`, with <name> one of
+  ${TOOL_NAMES.join(", ")}. Use the one that is you; an unknown name stores
+  nothing.`;
 
 /** VS Code's per-user config directory. Derived purely from the (dependency-injected) `homeDir`, never the real `%APPDATA%`/`$HOME` env vars, so tests stay fully isolated regardless of platform. Exported so tests can compute the same platform-dependent path rather than hardcoding one OS's layout. */
 export function vscodeUserDir(homeDir: string): string {
@@ -2091,17 +2108,6 @@ export const copilotJetbrains: ToolWiring = makeToolWiring(({ root, user }) => {
   const instructionsPath = join(root, ".github", "copilot-instructions.md");
   return [sharedMarkdownFile(instructionsPath, "copilot-jetbrains", AGENTS_MD_SHARED_BODY)];
 });
-
-export const TOOL_NAMES = [
-  "claude-code",
-  "codex",
-  "copilot-cli",
-  "copilot-vscode",
-  "copilot-visual-studio",
-  "copilot-jetbrains",
-  "opencode",
-] as const;
-export type ToolName = (typeof TOOL_NAMES)[number];
 
 export function getToolWiring(name: ToolName): ToolWiring {
   switch (name) {

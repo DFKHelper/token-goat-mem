@@ -197,6 +197,8 @@ export interface ImportFromMarkdownOptions {
   readonly boundPath?: string;
   /** ISO 8601 timestamp recorded as every imported fact's `captured_at`, instead of the moment of the import. A CLAUDE.md's rules are usually older than the store reading them, and stamping them `now` tells time-decay and contradiction precedence the opposite. No automatic default: there is no reliable machine-readable age for a markdown file. `mtime` is reset to checkout time by `git clone` (so it reads as "today" on precisely the fresh checkout where an import is most likely) and restored backups can carry arbitrary ones, while the real answer -- the file's last commit date -- needs git history this codebase deliberately does not shell out for. So the caller supplies it, and `mem import --help` shows the one-liner that produces the commit date. */
   readonly capturedAt?: string;
+  /** The host the caller named (`--host`), forwarded to `captureSuggested`; omitted means detect from the environment. */
+  readonly capturedHost?: string;
   /** When true, extracts and reports candidates but writes nothing (`captureSuggested` is never called). */
   readonly dryRun?: boolean;
 }
@@ -224,7 +226,12 @@ export type ImportOutcome =
   | { readonly status: "skipped_duplicate"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_known"; readonly candidate: ImportCandidate }
   | { readonly status: "skipped_error"; readonly candidate: ImportCandidate; readonly reason: string }
-  | { readonly status: "dry_run"; readonly candidate: ImportCandidate };
+  | {
+      readonly status: "dry_run";
+      readonly candidate: ImportCandidate;
+      /** Set only by a JSON dry run: what the real import would do to the row's labels and status. `dropped` is the trust fields it would not keep (no verifying tag, no `--trust`); `heldReason` is the screen's reason when it would store the row `pending` instead of the status the file asked for. */
+      readonly forecast?: { readonly dropped: readonly string[]; readonly heldReason: string | null; readonly untagged: boolean };
+    };
 
 export interface ImportResult {
   readonly filePath: string;
@@ -343,6 +350,7 @@ export function importFromMarkdown(db: Database.Database, options: ImportFromMar
       root: options.root,
       ...(options.boundPath !== undefined ? { path: options.boundPath } : {}),
       ...(options.capturedAt !== undefined ? { capturedAt: options.capturedAt } : {}),
+      ...(options.capturedHost !== undefined ? { capturedHost: options.capturedHost } : {}),
       ...(sourceExcerpt !== null ? { sourceExcerpt } : {}),
       ...(candidate.screenContext !== undefined ? { screenContext: candidate.screenContext } : {}),
     };

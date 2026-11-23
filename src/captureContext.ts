@@ -2,6 +2,7 @@
 
 import { resolve } from "node:path";
 import { resolveProjectIdentity } from "./projectIdentity.js";
+import { checkCapturedHost } from "./storedValues.js";
 
 export interface CaptureContext {
   readonly host: string | null;
@@ -22,11 +23,13 @@ export function captureProjectFor(root: string): string {
   return resolveProjectIdentity(root) ?? resolve(root);
 }
 
-/** Builds a capture's context. `host` and `model` are explicit only when the caller read them from a real payload field; the host falls back to {@link detectCaptureHost}, the model never falls back to anything. */
+/** Builds a capture's context. `host` is explicit when the caller named it (`--host`) or read it from a real payload field: a name on the `TOOL_NAMES` list is stored, anything else stores `null` and never the raw string, and neither falls back to the environment, since an explicit value is the caller's own statement (a Copilot terminal can inherit `CLAUDECODE=1`). Without an explicit host it falls back to {@link detectCaptureHost}. `model` is explicit only when the caller read it from a real payload field and never falls back to anything: no mem command receives one. */
 export function resolveCaptureContext(root: string, explicit: { readonly host?: string; readonly model?: string } = {}, env: NodeJS.ProcessEnv = process.env): CaptureContext {
   const nonEmpty = (value: string | undefined): string | null => (value !== undefined && value.trim().length > 0 ? value.trim() : null);
+  const named = nonEmpty(explicit.host);
+  const checked = named === null ? null : checkCapturedHost(named);
   return {
-    host: nonEmpty(explicit.host) ?? detectCaptureHost(env),
+    host: named === null ? detectCaptureHost(env) : checked?.ok === true ? checked.value : null,
     model: nonEmpty(explicit.model),
     project: captureProjectFor(root),
   };

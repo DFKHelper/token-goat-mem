@@ -17,6 +17,7 @@ import {
 } from "./cliRuntime.js";
 import { countAuditLog, listAuditLog, listAuditLogFactIdsByPrefix, STAMPED_REF_DETAIL_MARKER, type AuditLogFilter, type AuditLogRow } from "./db.js";
 import { isPlausibleIdPrefix, resolveFactIdOrPrefix } from "./storage.js";
+import { escapeForTerminal } from "./storedValues.js";
 import { daysAgoIso } from "./timeUtils.js";
 
 /** Stands in for the short fact id on a store-level event (an import summary) that names no fact, keeping the columns aligned. */
@@ -31,7 +32,7 @@ function visibleAuditDetail(detail: string): string {
 /** One audit row as a line: `[createdAt] event: detail`, or with `withFactId`, the short fact id between the timestamp and the event. `mem show`'s history block and `mem log` both render through this, so the two views of the same row cannot drift. */
 export function formatAuditLine(entry: AuditLogRow, options: { readonly withFactId?: boolean } = {}): string {
   const fact = options.withFactId === true ? `${entry.factId === null ? NO_FACT_PLACEHOLDER : shortFactId(entry.factId)}  ` : "";
-  return `[${entry.createdAt}] ${fact}${entry.event}: ${visibleAuditDetail(entry.detail)}`;
+  return `[${entry.createdAt}] ${fact}${entry.event}: ${escapeForTerminal(visibleAuditDetail(entry.detail))}`;
 }
 
 /** Resolves `--fact` to the one full fact id it names, looking in the live store and the audit log together. An exact live id wins outright; otherwise every id either place knows under that prefix is a candidate, so a prefix shared by a live fact and a gc-deleted one is reported as ambiguous instead of silently showing only the live one's trail. */

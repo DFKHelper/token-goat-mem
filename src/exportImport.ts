@@ -6,7 +6,7 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot } from "./anchors.js";
 import { CaptureValidationError, InvalidAnchorError, loadAllowlist, screenFactFields, validateFactFieldsOrThrow } from "./capture.js";
 import { insertAuditLog, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
-import { loadExportTrustKey, verifyRowTag, type TrustedRow } from "./exportTrust.js";
+import { loadExportTrustKey, readExistingExportTrustKey, verifyRowTag, type TrustedRow } from "./exportTrust.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import type { ImportCandidate, ImportOutcome, ImportResult } from "./import.js";
 import { readFileWithErrorMapping, statFileWithErrorMapping } from "./fileUtils.js";
@@ -20,7 +20,7 @@ import {
   MAX_CAPTURED_MODEL_LENGTH,
   MAX_CAPTURED_PROJECT_LENGTH,
 } from "./storedValues.js";
-import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
+import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, screenOnInsert, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
 import { FACT_KINDS, FACT_SCOPES, FACT_STATUSES } from "./types.js";
 import type { Fact, FactKind, FactScope, FactSourceType, FactStatus, NewFact } from "./types.js";
 
@@ -443,11 +443,12 @@ function parseJsonFacts(
 // ─────────────────────────────────────────────────────────────────────────── Import orchestration ───────────────────────────────────────────────────────────────────────────
 
 /** Reads and validates `options.path` into import candidates and their outcomes *without opening a database* -- the entire body of a `--dry-run` import, same rationale as `planImportFromMarkdown` (src/import.ts): opening mem's SQLite store does `mkdirSync` + creates the db file/WAL sidecars/schema on disk, which would contradict `--dry-run`'s "nothing written" contract. Unlike `planImportFromMarkdown`, a structurally invalid fact is already reported as `skipped_error` here (not deferred to the real import), since shape validation needs no DB access either. */
-export function planImportFromJson(options: { readonly path: string; readonly root?: string | undefined }): ImportResult {
+export function planImportFromJson(options: { readonly path: string; readonly root?: string | undefined; readonly trust?: boolean | undefined; readonly home?: string | undefined }): ImportResult {
   const root = resolve(options.root ?? process.cwd());
   // Same `root` the real import parses under, so the "scopeRoot outside the import root" rejection runs here too: a dry run that reports `would-import` for a fact the real run refuses is a promise the command cannot keep.
   const { filePath, entries } = parseJsonFacts(options.path, root);
   const allowlist = loadAllowlist(root);
+  const trustKey = readExistingExportTrustKey(options.home);
   const candidates = entries.map((entry) => entry.candidate);
   const seenIds = new Set<string>();
   const outcomes: ImportOutcome[] = entries.map((entry) => {
@@ -471,7 +472,17 @@ export function planImportFromJson(options: { readonly path: string; readonly ro
         reason: `refusing to import fact: possible secret detected -- ${matches.map((match) => `${match.field}: ${match.patternName}`).join("; ")}`,
       };
     }
-    return { status: "dry_run", candidate: entry.candidate };
+    // The same tag check, distrust and screen the real import runs, so the report names what it would drop or hold. The key is read from the home without opening or creating a store; no key means no row verifies.
+    const verified = entry.trust !== undefined && verifyRowTag(trustKey, entry.trust.row, entry.trust.tag);
+    const distrusted = verified || options.trust === true ? null : distrustFact(entry.newFact);
+    const landing = distrusted === null ? entry.newFact : distrusted.fact;
+    const approvedByReview = verified && entry.trust?.row.approved_by === "review" && entry.newFact.source_type === "derived";
+    const { hold, heldBack } = screenOnInsert(landing, approvedByReview);
+    return {
+      status: "dry_run",
+      candidate: entry.candidate,
+      forecast: { dropped: distrusted?.dropped ?? [], heldReason: heldBack ? (hold?.reason ?? null) : null, untagged: distrusted !== null },
+    };
   });
   return { filePath, candidates, outcomes };
 }

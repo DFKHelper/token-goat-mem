@@ -149,6 +149,10 @@ token-goat-mem is installed (`mem` on PATH).
   file-absent, file-newer-than, file-contains, file-not-contains, glob-exists,
   git-branch-is, git-tracked, package-version, valid-until, newest-of. The
   anchor path must stay inside --root (no "..", no absolute path).
+- Pass your own host name on `mem remember` and `mem suggest` so the row
+  records which tool captured it: `--host <name>`, with <name> one of
+  claude-code, codex, copilot-cli, copilot-vscode, copilot-visual-studio, copilot-jetbrains, opencode. Use the one that is you; an unknown name stores
+  nothing.
 ```
 
 No extension needed. The CLI is a standard tool like `npm` or `git`. If Codex or Copilot CLI have already run `mem init` against the same `AGENTS.md`, `mem init copilot-vscode` joins their same shared "## Memory" block instead of adding a duplicate one — all three tools' installs are tracked by one reference-counted marker, so the file never ends up with more than one "## Memory" section. `mem uninstall copilot-vscode` drops copilot-vscode from that tracking list; the block stays in place until the last tracked tool uninstalls.

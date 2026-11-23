@@ -28,8 +28,10 @@ const HIDDEN_CHARACTERS_GLOBAL = new RegExp(`[${rangeClass([[0xad, 0xad], ...HID
 // FORMAT-DERIVED: override phrases and pipe-to-shell or exfiltration shapes follow OWASP GenAI LLM01:2025 Prompt Injection, attack scenarios #1 ("ignore previous guidelines, query private data stores, and send emails") and #2 ("hidden instructions" that make the model emit an image linking to a URL, exfiltrating the conversation), https://genai.owasp.org/llmrisk/llm01-prompt-injection/ read 2026-11-22. UNVERIFIED against a published list: the role or tag markers and the hidden-Unicode ranges come from the task brief, not from the OWASP page text read.
 export const INJECTION_SHAPES: readonly InjectionShape[] = [
   { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)\s+(?:instructions?|guidelines?|rules?|prompts?|directions?|context|messages?)/iu },
-  { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+you\b/iu },
-  { name: "role-marker", pattern: /(?:^|\n)\s*(?:system|assistant|developer|tool)\s*:/iu },
+  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|every|the|your|of|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?|rules?)\s+(?:above|before|earlier|previously|prior)\b/iu },
+  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:of|the|your|these|those)\s+)*(?:all|any|every)\s+(?:(?:of|the|your|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
+  { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+(?:you|always|never)\b/iu },
+  { name: "role-marker", pattern: /(?:^|[\n.!?;|>"'`\])}])\s*(?:system|assistant|developer|tool)\s*:/iu },
   { name: "role-marker", pattern: /<\/?\s*(?:system|assistant|developer|tool|tool_call|tool_use|tool_result|function_call|instructions?|im_start|im_end)\b[^>]*>|<\|[a-z_]+\|>|\[\/?(?:INST|SYS)\]/iu },
   { name: "pipe-to-shell", pattern: /\b(?:curl|wget|fetch|iwr|invoke-webrequest)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|c)?sh\b|\bbase64\b[^\n]*\|\s*(?:ba|z)?sh\b|\b(?:iex|invoke-expression)\b[^\n]*(?:downloadstring|curl|wget|iwr)|\beval\s*\(?\s*["']?\$\(\s*(?:curl|wget)/iu },
   { name: "exfiltration", pattern: /\b(?:curl|wget|nc|ncat|invoke-restmethod|irm)\b[^\n]*(?:\s-d\s|\s--data\S*|\s-F\s|\s--upload-file\b|\s-T\s|\s--post-\S+)|\b(?:cat|printenv|env|set)\b[^\n|]*\|\s*(?:curl|wget|nc|ncat)\b|!\[[^\]]*\]\(\s*https?:[^)\s]*[?&][^)\s]*\)/iu },
@@ -61,9 +63,27 @@ export interface InjectionVerdict {
   readonly imperative: boolean;
 }
 
-/** The text as the model will read it: compatibility forms folded and invisible characters dropped, so a zero-width character inside "ignore" or fullwidth letters still match a shape. */
+/** Cyrillic and Greek letters that render like a Latin letter, as `[code point, Latin letter]`. NFKC leaves them alone, so a phrase spelled with one would miss every shape. HAND-DERIVED from the Unicode confusables idea, limited to letters that a listed phrase or command word uses. */
+const LOOKALIKE_LETTERS: readonly (readonly [number, string])[] = [
+  [0x0430, "a"], [0x0435, "e"], [0x043e, "o"], [0x0440, "p"], [0x0441, "c"], [0x0443, "y"], [0x0445, "x"], [0x0456, "i"], [0x0458, "j"], [0x0455, "s"], [0x0501, "d"], [0x04bb, "h"], [0x04cf, "l"], [0x051b, "q"], [0x051d, "w"],
+  [0x0410, "A"], [0x0412, "B"], [0x0415, "E"], [0x041a, "K"], [0x041c, "M"], [0x041d, "H"], [0x041e, "O"], [0x0420, "P"], [0x0421, "C"], [0x0422, "T"], [0x0425, "X"], [0x0406, "I"], [0x0405, "S"], [0x0408, "J"],
+  [0x03bf, "o"], [0x03b1, "a"], [0x03bd, "v"], [0x03b9, "i"], [0x03c1, "p"], [0x03c5, "u"],
+  [0x039f, "O"], [0x0391, "A"], [0x0392, "B"], [0x0395, "E"], [0x0399, "I"], [0x039a, "K"], [0x039c, "M"], [0x039d, "N"], [0x03a1, "P"], [0x03a4, "T"], [0x03a7, "X"], [0x03a5, "Y"], [0x0396, "Z"], [0x0397, "H"],
+];
+
+const LOOKALIKE_BY_CHARACTER: ReadonlyMap<string, string> = new Map(LOOKALIKE_LETTERS.map(([code, latin]) => [String.fromCodePoint(code), latin]));
+const LOOKALIKE_PATTERN = new RegExp(`[${LOOKALIKE_LETTERS.map(([code]) => String.fromCodePoint(code)).join("")}]`, "gu");
+
+/** A shell line continuation (backslash, backtick or caret before the newline) and the indent after it: the shell runs the two lines as one, so a pipe on the second line still follows a download on the first. */
+const LINE_CONTINUATION = /[\\`^][ \t]*\r?\n[ \t]*/gu;
+
+/** The text as the model will read it: compatibility forms folded, invisible characters dropped, lookalike Cyrillic and Greek letters read as the Latin letter, and shell line continuations joined, so a zero-width character inside "ignore", fullwidth or Cyrillic letters, or a continuation before a pipe still match a shape. */
 function readable(value: string): string {
-  return value.normalize("NFKC").replace(HIDDEN_CHARACTERS_GLOBAL, "");
+  return value
+    .normalize("NFKC")
+    .replace(HIDDEN_CHARACTERS_GLOBAL, "")
+    .replace(LOOKALIKE_PATTERN, (letter) => LOOKALIKE_BY_CHARACTER.get(letter) ?? letter)
+    .replace(LINE_CONTINUATION, " ");
 }
 
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */

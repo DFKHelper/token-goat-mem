@@ -37,24 +37,32 @@ function homeOf(db: Database.Database): string {
   return name === "" || name === ":memory:" ? resolveMemHome() : dirname(name);
 }
 
+/** The key stored at `path`, or `null` when the file is absent; a file that exists but is not 64 hex characters is an error, never silently replaced. */
+function readKeyFile(path: string): Buffer | null {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    if (!/^[0-9a-f]{64}$/u.test(text)) {
+      throw new Error(`${path} is not a 64-character hex key; refusing to replace it (move it aside to start a new key, which orphans earlier exports' tags)`);
+    }
+    return Buffer.from(text, "hex");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** The key an install already has, read without a database and never created: what a dry run uses to check tags without touching the store. `null` when the home has no key. */
+export function readExistingExportTrustKey(home: string = resolveMemHome()): Buffer | null {
+  return readKeyFile(join(home, EXPORT_TRUST_KEY_FILE));
+}
+
 /** The install's MAC key, or `null` when none exists and `create` is false. With `create`, a missing key is made owner-only (`wx`, so two processes cannot overwrite each other's key); a key file that exists but is not 64 hex characters is an error, never silently replaced, since replacing it would orphan every earlier export. */
 export function loadExportTrustKey(db: Database.Database, create: boolean): Buffer | null {
   const home = homeOf(db);
   const path = join(home, EXPORT_TRUST_KEY_FILE);
-  const read = (): Buffer | null => {
-    try {
-      const text = readFileSync(path, "utf8").trim();
-      if (!/^[0-9a-f]{64}$/u.test(text)) {
-        throw new Error(`${path} is not a 64-character hex key; refusing to replace it (move it aside to start a new key, which orphans earlier exports' tags)`);
-      }
-      return Buffer.from(text, "hex");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return null;
-      }
-      throw error;
-    }
-  };
+  const read = (): Buffer | null => readKeyFile(path);
   const existing = read();
   if (existing !== null || !create) {
     return existing;

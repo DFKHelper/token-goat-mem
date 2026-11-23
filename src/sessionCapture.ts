@@ -20,6 +20,8 @@ export interface FileTranscriptOptions {
   readonly root: string;
   /** `path` is refused by the callers: a transcript sentence names no single file to bind to. */
   readonly scope: Exclude<FactScope, "path">;
+  /** The host the caller named (`--host`); omitted means detect from the environment. Validated by `resolveCaptureContext`. */
+  readonly capturedHost?: string;
 }
 
 /** Scans `transcriptPath` and files every candidate not already in the store as a `pending` suggestion, returning the ids of the facts it created (restatements create none). An unreadable transcript yields no candidates rather than an error -- the hook path must fail open; a caller that named the file explicitly checks readability itself first. */
@@ -51,6 +53,7 @@ export function fileTranscriptSuggestions(db: Database.Database, options: FileTr
         stampedSourceRef: true,
         ...(sourceExcerpt !== null ? { sourceExcerpt } : {}),
         ...(candidate.capturedAt !== undefined ? { capturedAt: candidate.capturedAt } : {}),
+        ...(options.capturedHost !== undefined ? { capturedHost: options.capturedHost } : {}),
       });
       kept.push(fact.id);
     } catch (error) {

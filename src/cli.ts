@@ -489,7 +489,7 @@ function formatSupersessionLine(fact: Fact, edge: SupersessionEdge | null): stri
   if (edge.winner === undefined) {
     return `superseded_by: ${edge.winnerId} (no longer in the store -- pruned by mem gc)`;
   }
-  return `superseded_by: ${edge.winnerId} (${edge.winner.status}): ${edge.winner.text}`;
+  return `superseded_by: ${edge.winnerId} (${edge.winner.status}): ${escapeForTerminal(edge.winner.text)}`;
 }
 
 /** The optional sections `mem show` adds below a fact's core fields: its audit history, related facts, and the forget reason of a retired fact. */
@@ -532,16 +532,16 @@ function formatFactDetail(
     `id: ${fact.id}`,
     `kind: ${fact.kind}`,
     `status: ${fact.status}`,
-    `text: ${fact.text}`,
-    `subject: ${fact.subject ?? "(none)"}`,
-    `value: ${fact.value ?? "(none)"}`,
-    `scope: ${fact.scope}${scopeRoot !== null ? ` (${scopeRoot})` : ""}`,
+    `text: ${escapeForTerminal(fact.text)}`,
+    `subject: ${escapeForTerminal(fact.subject ?? "(none)")}`,
+    `value: ${escapeForTerminal(fact.value ?? "(none)")}`,
+    `scope: ${fact.scope}${scopeRoot !== null ? ` (${escapeForTerminal(scopeRoot)})` : ""}`,
     `source_type: ${fact.source_type}`,
-    `source_ref: ${fact.source_ref ?? "(none)"}`,
-    `why: ${fact.why ?? "(none)"}`,
+    `source_ref: ${escapeForTerminal(fact.source_ref ?? "(none)")}`,
+    `why: ${escapeForTerminal(fact.why ?? "(none)")}`,
     ...(isCodified(fact) ? [`codified_by: ${fact.codified_by ?? ""}  (withheld from recall; clear with mem edit ${fact.id} --codified-by "")`] : []),
     `captured_at: ${fact.captured_at}`,
-    `anchor: ${fact.anchor ?? "(none)"}  freshness=${formatVerdict(freshness, freshnessReason)}`,
+    `anchor: ${escapeForTerminal(fact.anchor ?? "(none)")}  freshness=${formatVerdict(freshness, freshnessReason)}`,
     confidenceLine,
   ];
   const supersession = formatSupersessionLine(fact, edge);
@@ -554,7 +554,7 @@ function formatFactDetail(
   if (sources.length > 0) {
     lines.push("sources:");
     for (const source of sources) {
-      lines.push(`  - [${source.storedAt}] ${source.excerpt}`);
+      lines.push(`  - [${source.storedAt}] ${escapeForTerminal(source.excerpt)}`);
     }
   }
   // The audit log has recorded every capture, edit, pin, and status change since the first release and nothing could read it back, so the trail that exists so this tool's output can be trusted was write-only. It matters most for `mem edit`, which overwrites text in place: the previous wording lives nowhere else in the store once the row is updated.
@@ -752,7 +752,7 @@ function formatPendingContradictionLine(db: Database.Database, fact: Fact, root:
   }
   // The hint is only runnable once this fact is promoted: --by refuses a winner that is still pending.
   return (
-    `    may contradict ${top.fact.id} "${auditValuePreview(top.fact.text)}"\n` +
+    `    may contradict ${top.fact.id} "${escapeForTerminal(auditValuePreview(top.fact.text))}"\n` +
     `    mem forget ${top.fact.id} --by ${fact.id}  (if this fact replaces it; promote this one first)`
   );
 }
@@ -855,11 +855,17 @@ function formatWiringPlanForUninstall(plan: WiringPlan): string {
 // ─────────────────────────────────────────────────────────────────────────── import ───────────────────────────────────────────────────────────────────────────
 
 function formatImportOutcomeLine(outcome: ImportOutcome, dryRun = false): string {
-  const { candidate } = outcome;
-  const where = `${candidate.sourceRef}`;
+  const candidate = { ...outcome.candidate, text: escapeForTerminal(outcome.candidate.text) };
+  const where = escapeForTerminal(`${candidate.sourceRef}`);
   switch (outcome.status) {
-    case "dry_run":
-      return `  would-import  ${where}  "${candidate.text}"`;
+    case "dry_run": {
+      const forecast = outcome.forecast;
+      const notes = [
+        ...(forecast !== undefined && forecast.dropped.length > 0 ? [`not kept: ${forecast.dropped.join(", ")}`] : []),
+        ...(forecast?.heldReason !== undefined && forecast.heldReason !== null ?[`held pending for mem review: ${forecast.heldReason}`] : []),
+      ];
+      return `  would-import  ${where}  "${candidate.text}"${notes.length > 0 ? `  (${notes.join("; ")})` : ""}`;
+    }
     case "imported":
       return `  imported      ${where}  ${outcome.fact.id}  "${candidate.text}"${outcome.droppedHeldBy !== undefined ? `  (held_by ${outcome.droppedHeldBy} dropped: not in this store)` : ""}${outcome.untrusted !== undefined && outcome.untrusted.dropped.length > 0 ? `  (not kept: ${outcome.untrusted.dropped.join(", ")})` : ""}`;
     case "skipped_duplicate":
@@ -1488,6 +1494,7 @@ interface RememberCliOptions {
   readonly why?: string;
   readonly root?: string;
   readonly path?: string;
+  readonly host?: string;
 }
 
 interface ScanSessionCliOptions {
@@ -1496,6 +1503,7 @@ interface ScanSessionCliOptions {
   readonly root?: string;
   readonly scope?: string;
   readonly quiet?: boolean;
+  readonly host?: string;
 }
 
 interface ImportCliOptions {
@@ -1508,7 +1516,11 @@ interface ImportCliOptions {
   readonly trust?: boolean;
   readonly path?: string;
   readonly capturedAt?: string;
+  readonly host?: string;
 }
+
+/** One help line for every command that records which host captured a row; the list is the one `checkCapturedHost` validates against. */
+const HOST_OPTION_HELP = `The tool you are running under, one of ${TOOL_NAMES.join(", ")}; recorded as the row's captured host and wins over environment detection. An unknown name stores nothing`;
 
 /** `--scope path` and `--path` are required together: a `scope="path"` fact with no `--path` binds to `root` itself (the exact bug this pairing exists to close -- a "path" fact behaving as a "project" fact), and a bare `--path` with no `--scope path` is a flag the caller almost certainly meant to pair but did not, so it is rejected rather than silently ignored. */
 function validateScopePathPairing(rawScope: string | undefined, rawPath: string | undefined): void {
@@ -1627,7 +1639,7 @@ async function runDream(db: Database.Database, options: DreamCliOptions): Promis
   }
   const lines = [header, `${result.candidates.length} candidate inference(s) -- nothing was written; this is a report`];
   for (const candidate of result.candidates) {
-    lines.push(`  [${candidate.kind}] ${candidate.text}`);
+    lines.push(`  [${candidate.kind}] ${escapeForTerminal(candidate.text)}`);
     // Ids, not text: the point of a citation is that the reader can go look, and `mem show <id>` is how they look.
     lines.push(`    from: ${candidate.supports.join(" ")}`);
   }
@@ -1714,6 +1726,7 @@ export function buildProgram(): Command {
     .option("--why <reason>", "Why this holds -- the reason a later session should not relitigate it (shown beside the fact on recall)")
     .option("--root <path>", "Project root for .mem/allowlist and scope binding (default: current directory)")
     .option("--path <file>", "File or directory this fact is bound to, resolved against --root (required when --scope path, rejected otherwise)")
+    .option("--host <name>", HOST_OPTION_HELP)
     .action(
       guard(async (text: string, options: RememberCliOptions) => {
         validateScopePathPairing(options.scope, options.path);
@@ -1733,6 +1746,7 @@ export function buildProgram(): Command {
           ...(options.sourceRef !== undefined ? { screenContext: options.sourceRef } : {}),
           ...(options.why !== undefined ? { why: options.why } : {}),
           ...(options.path !== undefined ? { path: options.path } : {}),
+          ...(options.host !== undefined ? { capturedHost: options.host } : {}),
         };
         const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds, heldForReview } = await withDb((db) =>
           captureExplicit(db, input)
@@ -1749,7 +1763,7 @@ export function buildProgram(): Command {
               : `remembered ${factNounPhrase(fact.kind)} ${fact.id} (resolved pending suggestion; promoted to active)\n`
             : reaffirmed === true
               ? `reaffirmed ${factNounPhrase(fact.kind)} ${fact.id} (already stored; refreshed rather than duplicated` +
-                  (fact.anchor !== null ? `; anchor: ${fact.anchor}` : "") +
+                  (fact.anchor !== null ? `; anchor: ${escapeForTerminal(fact.anchor)}` : "") +
                   `)\n`
               : `remembered ${factNounPhrase(fact.kind)} ${fact.id}\n`
         );
@@ -1775,6 +1789,7 @@ export function buildProgram(): Command {
     .option("--why <reason>", "Why this holds -- the reason a later session should not relitigate it (shown beside the fact on recall)")
     .option("--root <path>", "Project root for .mem/allowlist and scope binding (default: current directory)")
     .option("--path <file>", "File or directory this fact is bound to, resolved against --root (required when --scope path, rejected otherwise)")
+    .option("--host <name>", HOST_OPTION_HELP)
     .action(
       guard(async (text: string, options: RememberCliOptions) => {
         validateScopePathPairing(options.scope, options.path);
@@ -1794,6 +1809,7 @@ export function buildProgram(): Command {
           ...(options.sourceRef !== undefined ? { screenContext: options.sourceRef } : {}),
           ...(options.why !== undefined ? { why: options.why } : {}),
           ...(options.path !== undefined ? { path: options.path } : {}),
+          ...(options.host !== undefined ? { capturedHost: options.host } : {}),
         };
         const { fact, sighted, alreadyKnown } = await withDb((db) => captureSuggested(db, input));
         const reusedExistingRow = sighted === true || alreadyKnown === true;
@@ -1886,6 +1902,7 @@ export function buildProgram(): Command {
       "--captured-at <iso>",
       "--from-md only: ISO 8601 timestamp to record as each imported fact's captured_at, instead of now -- a file's rules are usually older than the store reading them, and captured_at drives time-decay and contradiction precedence. For the file's last commit date: --captured-at \"$(git log -1 --format=%aI -- CLAUDE.md)\""
     )
+    .option("--host <name>", `--from-md only: ${HOST_OPTION_HELP}`)
     .option("--dry-run", "Report what would be imported without writing anything")
     .option(
       "--trust",
@@ -1909,7 +1926,7 @@ export function buildProgram(): Command {
           const fromJson = options.fromJson;
           const jsonRoot = resolveRoot(options.root);
           const result = dryRun
-            ? planImportFromJson({ path: fromJson, root: jsonRoot })
+            ? planImportFromJson({ path: fromJson, root: jsonRoot, ...(options.trust === true ? { trust: true } : {}) })
             : await withDb((db) => importFromJson(db, { path: fromJson, root: jsonRoot, ...(options.trust === true ? { trust: true } : {}) }));
           // A dry run cannot see the store, so duplicate ids are the one refusal it cannot predict. Say so rather than let a clean plan imply the real import has nothing left to refuse.
           const duplicateNote =
@@ -1936,6 +1953,7 @@ export function buildProgram(): Command {
                 ...(kind !== undefined ? { kind } : {}),
                 ...(options.path !== undefined ? { boundPath: options.path } : {}),
                 ...(options.capturedAt !== undefined ? { capturedAt: options.capturedAt } : {}),
+                ...(options.host !== undefined ? { capturedHost: options.host } : {}),
               })
             );
         // A dry run cannot see the store, so a bullet matching an already-known fact is the one skip it cannot predict -- same limitation, same disclosure, as --from-json's duplicate-id note above.
@@ -2333,6 +2351,7 @@ export function buildProgram(): Command {
     .option("--root <path>", "Project root the captured facts bind to (default: current directory)")
     .option("--scope <scope>", "global or project", "project")
     .option("--quiet", "Emit nothing on success -- the hook default, so a scan never writes into the session")
+    .option("--host <name>", HOST_OPTION_HELP)
     .action(
       guard(async (options: ScanSessionCliOptions) => {
         const envelope = options.hookStdin === true ? await readHookEnvelope() : {};
@@ -2357,7 +2376,7 @@ export function buildProgram(): Command {
           throw new UsageError("scan-session cannot bind facts to a file: use `mem remember --scope path --path <file>` instead");
         }
         const root = resolveRoot(options.root);
-        const stored = await withDb((db) => fileTranscriptSuggestions(db, { transcriptPath, root, scope }));
+        const stored = await withDb((db) => fileTranscriptSuggestions(db, { transcriptPath, root, scope, ...(options.host !== undefined ? { capturedHost: options.host } : {}) }));
         if (options.quiet === true) {
           return;
         }

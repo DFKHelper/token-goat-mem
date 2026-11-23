@@ -8,7 +8,7 @@ import { getEpoch, writeEpoch } from "./epoch.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import { extractFacets, normalizeTermKey, type FactFacets } from "./facets.js";
 import { hashFactText, normalizeFactText } from "./factText.js";
-import { holdReasonFor, INJECTION_HOLD_EVENT } from "./injectionScreen.js";
+import { holdReasonFor, INJECTION_HOLD_EVENT, type HoldReason } from "./injectionScreen.js";
 import { normalizePath } from "./pathUtils.js";
 import { runMigrations } from "./migrations.js";
 import type { Fact, FactFilter, FactLink, FactUpdate, NewFact, NewSource, Source, FactStatus } from "./types.js";
@@ -414,12 +414,16 @@ export function insertFact(db: Db, fact: NewFact): Fact {
   return rowToFact(row);
 }
 
+/** What the screen does to `fact` on insert: the hold reason (or `null`), the status asked for, and whether the status is pushed to `pending`. Shared with `mem import --dry-run` so its report cannot drift from the write. An approved row skips the screen: a person already released it in `mem review`, and a verified export (src/exportTrust.ts) says so. */
+export function screenOnInsert(fact: NewFact, approvedByReview: boolean): { readonly hold: HoldReason | null; readonly requested: FactStatus; readonly heldBack: boolean } {
+  const hold = approvedByReview ? null : holdReasonFor(fact);
+  const requested = fact.status ?? "active";
+  return { hold, requested, heldBack: hold !== null && (requested === "active" || requested === "pinned") };
+}
+
 /** `insertFact` behind the prompt-injection screen (src/injectionScreen.ts): the one write every capture path uses (`capture.ts`'s `writeFact`, which `mem remember`, `mem suggest`, `mem scan-session` and `mem import --from-md` all reach, and `exportImport.ts`). A non-user fact that is injection-shaped, or an imperative preference, requested `active` or `pinned` is stored `pending` instead and gets an audit row `mem review` shows; a user-source fact is stored exactly as asked. The raw `insertFact` stays the storage primitive for seeding and tests, and `tests/injectionScreen.test.ts` pins that no other `src/` file calls it. */
 export function insertScreenedFact(db: Db, fact: NewFact, options: { readonly approvedByReview?: boolean } = {}): Fact {
-  // An approved row skips the screen: a person already released it in `mem review`, and a verified export (src/exportTrust.ts) says so. The approval is written back as the same audit event review writes, so a later export carries it again.
-  const hold = options.approvedByReview === true ? null : holdReasonFor(fact);
-  const requested = fact.status ?? "active";
-  const heldBack = hold !== null && (requested === "active" || requested === "pinned");
+  const { hold, requested, heldBack } = screenOnInsert(fact, options.approvedByReview === true);
   const tx = db.transaction((): Fact => {
     const stored = insertFact(db, heldBack ? { ...fact, status: "pending" } : fact);
     if (hold !== null && (heldBack || hold.injectionShaped)) {

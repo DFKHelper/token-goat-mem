@@ -75,6 +75,10 @@ token-goat-mem is installed (`mem` on PATH).
   file-absent, file-newer-than, file-contains, file-not-contains, glob-exists,
   git-branch-is, git-tracked, package-version, valid-until, newest-of. The
   anchor path must stay inside --root (no "..", no absolute path).
+- Pass your own host name on `mem remember` and `mem suggest` so the row
+  records which tool captured it: `--host <name>`, with <name> one of
+  claude-code, codex, copilot-cli, copilot-vscode, copilot-visual-studio, copilot-jetbrains, opencode. Use the one that is you; an unknown name stores
+  nothing.
 ```
 
 This is the same wording `mem init codex` writes. If both tools are installed against the same `AGENTS.md`, they share this one block -- see "Quick start" above.
