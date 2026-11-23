@@ -51,8 +51,11 @@ export function checkPlainText(raw: string, max: number): Checked<string> {
     : { ok: false, reason: `a single-line value of at most ${max} characters with no control characters` };
 }
 
-/** Code points shown as escapes besides the Unicode `Cc` class (C0 and C1 controls): the line and paragraph separators and the bidirectional controls that reorder what a terminal shows. */
-export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set([0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+// DEL and the C1 controls: JSON has no Cc test, so the JSON escaper needs them listed here.
+const DEL_AND_C1 = Array.from({ length: 0x9f - 0x7f + 1 }, (_, i) => 0x7f + i);
+
+/** Code points shown as escapes besides the Unicode `Cc` class: DEL and C1 (listed for the JSON escaper), the line and paragraph separators, and the bidirectional controls that reorder what a terminal shows. */
+export const HIDDEN_CODE_POINTS: ReadonlySet<number> = new Set([...DEL_AND_C1, 0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
 
 /** Backslash, built from its code point so no escape sequence has to be written in this file. */
 const BACKSLASH = String.fromCharCode(92);

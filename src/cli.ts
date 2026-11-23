@@ -169,6 +169,7 @@ import {
   getFactById,
 
   getUsefulnessCounts,
+  isHeldByScreen,
   listEntityCounts,
   listFacts,
   listFactsNeedingEmbedding,
@@ -280,6 +281,9 @@ function guardUserFactEditOrThrow(fact: Fact, force: boolean | undefined): void 
   }
 }
 
+const HELD_EDIT_NOTICE =
+  "held pending for review: the screen holds this text from a non-user source -- resolve it with `mem review`\n";
+
 /** Reverses the most recent `mem edit` on a fact, restoring every field that edit touched to the value `buildEditPriorPayload` recorded for it -- `mem review --undo`'s `undoReject` pattern applied to `mem edit`, which had no equivalent: an edit overwrote a fact in place with no way to walk it back through the CLI, only by hand-editing the database. Refuses on anything other than the fact's own last audit row being a recoverable `edit`: a fact whose last action was a `pin`/`forget`/earlier `edit_undo` names that action instead of guessing, and a fact whose last edit predates the `prior_json` column (or was itself an `edit_undo`, which never records one) refuses cleanly rather than restoring nothing and reporting success. */
 function undoEdit(db: Database.Database, id: string, root: string): string {
   const fact = resolveIdArgOrThrow(db, id);
@@ -321,6 +325,9 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   });
   // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
   tx.immediate();
+  if (isHeldByScreen(db, fact.id)) {
+    process.stdout.write(HELD_EDIT_NOTICE);
+  }
   return fact.id;
 }
 
@@ -2587,7 +2594,7 @@ export function buildProgram(): Command {
         }
         validateFactEditOrThrow(patch);
 
-        const updated = await withDb((db) => {
+        const { fact: updated, held } = await withDb((db) => {
           const existing = resolveIdArgOrThrow(db, id);
           // Recording where a fact is codified changes none of what the user stated, so it needs no --force even on a user fact; any other field in the same edit still does.
           const touchesStatedFields = Object.keys(patch).some((field) => field !== "codified_by");
@@ -2618,9 +2625,12 @@ export function buildProgram(): Command {
             return fact;
           });
           // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
-          return tx.immediate();
+          return { fact: tx.immediate(), held: isHeldByScreen(db, existing.id) };
         });
         process.stdout.write(`edited ${updated.id}\n`);
+        if (held) {
+          process.stdout.write(HELD_EDIT_NOTICE);
+        }
       })
     );
 

@@ -602,8 +602,29 @@ export function countFacts(db: Db, filter: FactFilter = {}): number {
   return row === undefined ? 0 : row.count;
 }
 
+/** The injection hold an edit earns, or null when the patch writes no screened field. */
+function editHoldFor(current: Fact, patch: FactUpdate): HoldReason | null {
+  if (patch.text === undefined && patch.subject === undefined && patch.value === undefined && patch.why === undefined) {
+    return null;
+  }
+  return holdReasonFor({
+    text: patch.text ?? current.text,
+    kind: current.kind,
+    source_type: current.source_type,
+    subject: patch.subject === undefined ? current.subject : patch.subject,
+    value: patch.value === undefined ? current.value : patch.value,
+    why: patch.why === undefined ? current.why : patch.why,
+  });
+}
+
 /** Applies a partial update to an existing fact and returns the updated row, or `undefined` if `id` does not exist. Fields not present on `patch` are left unchanged; a field explicitly set to `null` (where nullable) clears it. `kind`, `source_type`, and `captured_at` are not editable (see `FactUpdate`'s doc comment in src/types.ts for why). A `patch` with no recognized fields is a no-op read (no epoch bump, since nothing changed). */
-export function updateFact(db: Db, id: string, patch: FactUpdate): Fact | undefined {
+export function updateFact(db: Db, id: string, requested: FactUpdate): Fact | undefined {
+  // Every edit path writes through here, so the injection screen runs here too (a non-user text edit is held).
+  const current = getFactById(db, id);
+  const hold = current === undefined ? null : editHoldFor(current, requested);
+  // A held edit leaves an active or pinned fact pending, as a held capture is stored.
+  const demote = hold !== null && (current?.status === "active" || current?.status === "pinned");
+  const patch: FactUpdate = demote ? { ...requested, status: "pending" } : requested;
   const sets: string[] = [];
   const params: unknown[] = [];
 
@@ -692,6 +713,9 @@ export function updateFact(db: Db, id: string, patch: FactUpdate): Fact | undefi
     const result = db.prepare(`UPDATE facts SET ${finalSets.join(", ")} WHERE id = ?`).run(...finalParams, next, id);
     if (result.changes > 0) {
       writeEpoch(db, next);
+      if (hold !== null) {
+        insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: id, detail: `held on edit: ${hold.reason}` });
+      }
       if (patch.text !== undefined) {
         // Terms describe `facts.text`, so an edit that rewrites the text has to re-extract them in the same transaction. Skipping this leaves `mem recall --entity` matching a fact on an identifier its text no longer mentions -- a stale claim rather than a missing one, and nothing downstream could tell it apart from a correct hit. Trimmed to match what was actually stored above, not the raw patch.
         replaceFactTermsInternal(db, id, extractFacets(patch.text.trim()), false);
