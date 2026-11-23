@@ -132,9 +132,22 @@ export function truncationNotice(shown: number, total: number): string {
   return `showing ${shown} of ${total} -- use --limit to see more\n`;
 }
 
+/** Line and paragraph separators and bidi controls, which JSON leaves raw and a terminal acts on. */
+const JSON_UNSAFE_CODE_POINTS: ReadonlySet<number> = new Set([0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+
+/** `json` with each such character written as a JSON unicode escape, which parses to the same string. */
+export function escapeUnsafeJsonCodePoints(json: string): string {
+  let out = "";
+  for (const char of json) {
+    const code = char.codePointAt(0) ?? 0;
+    out += JSON_UNSAFE_CODE_POINTS.has(code) ? `\\u${code.toString(16).padStart(4, "0")}` : char;
+  }
+  return out;
+}
+
 /** The one serialization every `--json` output uses (two-space indent), so machine output cannot drift per command. */
 export function formatJson(data: unknown): string {
-  return JSON.stringify(data, null, 2);
+  return escapeUnsafeJsonCodePoints(JSON.stringify(data, null, 2));
 }
 
 /** Writes `data` as JSON under `--json`, otherwise `plain()` (rendered only when needed), followed by one newline either way. */
