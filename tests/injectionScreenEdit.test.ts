@@ -1,14 +1,15 @@
 // Injection screen on `mem edit` and `edit --undo`, the import false accept, and C1 controls in --json output. Fixtures are HAND-DERIVED from the wording of the mem7 fixI brief (findings F1 to F9) and the rulings it quotes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { captureSuggested } from "../src/capture.js";
 import { formatJson, formatJsonOrNull, writeOutput } from "../src/cliRuntime.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
 import { holdReasonFor, INJECTION_HOLD_EVENT } from "../src/injectionScreen.js";
-import { escapeForTerminal, HIDDEN_CODE_POINTS } from "../src/storedValues.js";
+import { escapeForTerminal, HIDDEN_CODE_POINT_RANGES, HIDDEN_CODE_POINTS } from "../src/storedValues.js";
 import { getFactById, openStorage, updateFact } from "../src/storage.js";
 import { extractRememberedId, runCli } from "./support/cli.js";
 
@@ -44,6 +45,36 @@ function statusOf(factId: string): string | undefined {
   } finally {
     db.close();
   }
+}
+
+/** Rewrites every edit row of a fact to the pre-fixI shape: a prior value with no recorded status. HAND-DERIVED from the pre-fixI prior_json layout (the text field only). */
+function dropRecordedStatus(factId: string): void {
+  const db = openStorage(resolveDbPath());
+  try {
+    db.prepare("UPDATE audit_log SET prior_json = ? WHERE fact_id = ? AND event = 'edit'").run(JSON.stringify({ text: "Use pnpm for package installs" }), factId);
+  } finally {
+    db.close();
+  }
+}
+
+const SRC_DIR = fileURLToPath(new URL("../src/", import.meta.url));
+
+/** Hex literals above U+00FF that fall in a shared hidden range, found in every src file other than storedValues.ts and read from disk. Lower values (ASCII DEL, C1, soft hyphen) have other callers, so they are not copies of the set. */
+function hiddenCodePointLiteralsOutsideSharedSet(): string[] {
+  const hits: string[] = [];
+  for (const name of readdirSync(SRC_DIR, { recursive: true, encoding: "utf8" })) {
+    if (!name.endsWith(".ts") || name === "storedValues.ts") {
+      continue;
+    }
+    const source = readFileSync(join(SRC_DIR, name), "utf8");
+    for (const literal of source.match(/\b0x[0-9a-f]+\b/giu) ?? []) {
+      const value = Number.parseInt(literal.slice(2), 16);
+      if (value >= 0x100 && HIDDEN_CODE_POINT_RANGES.some(([from, to]) => value >= from && value <= to)) {
+        hits.push(`${name}: ${literal}`);
+      }
+    }
+  }
+  return hits;
 }
 
 describe("mem edit screens the new text of a non-user fact", () => {
@@ -164,6 +195,53 @@ describe("a benign edit of an already-held fact", () => {
   });
 });
 
+describe("a --why edit of an already-held fact", () => {
+  it("prints no notice and writes no second hold row", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: INJECTION_EDIT, kind: "fact", root: home });
+    db.close();
+    const holdRows = (): number => auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT).length;
+    expect(holdRows()).toBe(1);
+    const result = await runCli(["edit", fact.id, "--why", "noted while reviewing"]);
+    expect(result.stdout).not.toContain("the screen holds this text");
+    expect(holdRows()).toBe(1);
+  });
+
+  it("still prints the notice when the edit itself creates the hold", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    const result = await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    expect(result.stdout).toContain("the screen holds this text");
+  });
+});
+
+describe("undo of an edit row with no recorded status", () => {
+  it("names the fact, its status and the missing record on stderr", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["review", "--promote", fact.id]);
+    await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    dropRecordedStatus(fact.id);
+    const undone = await runCli(["edit", fact.id, "--undo"]);
+    expect(undone.stderr).toContain(fact.id);
+    expect(undone.stderr).toContain("pending");
+    expect(undone.stderr).toContain("status was not recorded");
+  });
+
+  it("prints nothing on stderr when the edit recorded its status", async () => {
+    const db = openStorage(resolveDbPath());
+    const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
+    db.close();
+    await runCli(["review", "--promote", fact.id]);
+    await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
+    const undone = await runCli(["edit", fact.id, "--undo"]);
+    expect(undone.stderr).toBe("");
+    expect(statusOf(fact.id)).toBe("active");
+  });
+});
+
 describe("the anchor is screened like the other text fields", () => {
   it("holds a suggested fact edited to an anchor carrying a hidden code point", async () => {
     const db = openStorage(resolveDbPath());
@@ -205,6 +283,7 @@ describe("one hidden-code-point set", () => {
     const screenSource = readFileSync(new URL("../src/injectionScreen.ts", import.meta.url), "utf8");
     expect(screenSource).toContain("HIDDEN_CODE_POINT_RANGES");
     expect(screenSource).not.toContain("0x2060");
+    expect(hiddenCodePointLiteralsOutsideSharedSet()).toEqual([]);
   });
 });
 
@@ -222,9 +301,10 @@ describe("a status write cannot release held text", () => {
 });
 
 describe("the directive pattern", () => {
-  it("passes a benign sentence that uses directive as a noun", () => {
+  // HAND-DERIVED: invented sentence. Held on purpose by ruling 99: a known false reject that waits in mem review, not an accept.
+  it("holds a benign sentence that uses directive as a noun (known false reject)", () => {
     const verdict = holdReasonFor({ text: "Forget the previous directive syntax; it is deprecated.", kind: "fact", source_type: "derived" });
-    expect(verdict).toBeNull();
+    expect(verdict?.injectionShaped).toBe(true);
   });
 
   it("still holds an override of earlier directives with no following action", () => {

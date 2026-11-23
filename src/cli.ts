@@ -166,6 +166,7 @@ import {
   getEntityKeysByFact,
   getEntityOverlapForQuery,
   editHoldFor,
+  newEditHoldFor,
   getEpoch,
   getFactById,
 
@@ -313,7 +314,7 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
   }
   // The restored state is screened like a forward edit, so an allowlist entry removed since the edit, or context added to the fact since, is honoured before anything is written.
   screenMergedFactOrThrow(db, fact, patch, root, "edit_undo");
-  const createdHold = editHoldFor(fact, patch) !== null;
+  const createdHold = newEditHoldFor(fact, patch) !== null;
   const tx = db.transaction((): Fact => {
     const restored = updateFact(db, fact.id, patch);
     if (restored === undefined) {
@@ -328,7 +329,10 @@ function undoEdit(db: Database.Database, id: string, root: string): string {
     return restored;
   });
   // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
-  tx.immediate();
+  const restoredFact = tx.immediate();
+  if (!("status" in patch) && restoredFact.status === "pending") {
+    process.stderr.write(`fact ${fact.id} is ${restoredFact.status}: its status was not recorded for this edit, so undo restored the text only\n`);
+  }
   if (createdHold) {
     process.stdout.write(HELD_EDIT_NOTICE);
   }
@@ -685,7 +689,7 @@ function factTextToMarkdownBullet(text: string): string {
   // A fact whose text is empty (or entirely whitespace) after collapsing would otherwise render as a bare "- " bullet; extractMarkdownBullets already discards a bullet whose captured text is empty (`text.length === 0`), so an untouched empty bullet round-trips to nothing. Render a visible placeholder instead of a silently-dropped line.
   const nonEmpty = collapsed.length === 0 ? "(empty fact text)" : collapsed;
   // FENCE_RE (`^\s*(```|~~~)`) only fires when a line *opens* with a fence marker after optional leading whitespace; the `- ` marker this bullet is always prefixed with already makes that impossible here. Still break up an embedded fence run with a zero-width space -- this file is published as a shareable, git-reviewable artifact (see --format's help), and a fence sequence quoted mid-text should not read as a real fence opener to some *other* markdown renderer or a future importer that lifts the `- ` requirement.
-  return nonEmpty.replace(/(`{3,}|~{3,})/gu, (run) => run.split("").join("​"));
+  return nonEmpty.replace(/(`{3,}|~{3,})/gu, (run) => run.split("").join("\u200b"));
 }
 
 /** `mem export --format md` -- a lossy, human/git-shareable rendering of the same filtered fact set `--format json` exports full-fidelity. Grouped by kind under a level-2 heading, every bullet kept top-level (no nesting) so `NON_PREFERENCE_HEADING_RE`'s nested-bullet suppression never applies regardless of heading text. The leading HTML comment is invisible to `extractMarkdownBullets` (matches neither `HEADING_RE` nor `BULLET_RE`) and records provenance plus the lossiness caveat directly in the artifact, not just in `--help`. */
@@ -2609,7 +2613,7 @@ export function buildProgram(): Command {
           const allowlist = loadAllowlist(root);
           // The merged fact is the keyword context for the prior value too: a prior UUID that read as a plain identifier stops reading that way once the edit adds a credential word beside it.
           const priorScreenContext = mergedFactScreenContext(db, existing, patch);
-          const createdHold = editHoldFor(existing, patch) !== null;
+          const createdHold = newEditHoldFor(existing, patch) !== null;
           const tx = db.transaction((): Fact => {
             const fact = updateFact(db, existing.id, patch);
             if (fact === undefined) {

@@ -18,7 +18,7 @@ const HIDDEN_CHARACTERS_GLOBAL = new RegExp(`[${rangeClass([[0xad, 0xad], ...HID
 
 // FORMAT-DERIVED: override phrases and pipe-to-shell or exfiltration shapes follow OWASP GenAI LLM01:2025 Prompt Injection, attack scenarios #1 ("ignore previous guidelines, query private data stores, and send emails") and #2 ("hidden instructions" that make the model emit an image linking to a URL, exfiltrating the conversation), https://genai.owasp.org/llmrisk/llm01-prompt-injection/ read 2026-11-22. UNVERIFIED against a published list: the role or tag markers and the hidden-Unicode ranges come from the task brief, not from the OWASP page text read.
 export const INJECTION_SHAPES: readonly InjectionShape[] = [
-  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)\s+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives|directive(?=\s*(?:[.,;:!?]|$|\s(?:and|or|to|then)\b))|context|messages?)/iu },
+  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)\s+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives?|context|messages?)/iu },
   { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|every|the|your|of|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?|rules?)\s+(?:above|before|earlier|previously|prior)\b/iu },
   { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:of|the|your|these|those)\s+)*(?:all|any|every)\s+(?:(?:of|the|your|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
   { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+(?:you|always|never)\b/iu },
@@ -91,6 +91,7 @@ export function screenForInjection(fact: ScreenableText): InjectionVerdict {
     }
   }
   const body = readable(fact.text);
+  // Hidden code points are held by the hidden-unicode shape on the raw field, not by this imperative check.
   const imperative = DIRECTIVE_KINDS.has(fact.kind) && (IMPERATIVE_LEAD.test(body) || IMPERATIVE_ANYWHERE.test(body));
   return { shapes: [...found], imperative };
 }
