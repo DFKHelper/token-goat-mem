@@ -117,7 +117,7 @@ describe("importing held_by", () => {
   it("drops a held_by naming an id the target store lacks, and says so", () => {
     const db = openStorage(resolveDbPath());
     try {
-      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, MISSING)]), root: home });
+      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, MISSING)]), root: home, trust: true });
       const outcome = result.outcomes[0];
       expect(outcome?.status === "imported" ? outcome.droppedHeldBy : undefined).toBe(MISSING);
       expect(getFactById(db, OLDER)?.held_by ?? null).toBeNull();
@@ -130,7 +130,7 @@ describe("importing held_by", () => {
     const db = openStorage(resolveDbPath());
     try {
       const newer = { ...heldRow(NEWER, OLDER), status: "active", prior_status: null, held_by: null };
-      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, NEWER), newer]), root: home });
+      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, NEWER), newer]), root: home, trust: true });
       expect(result.outcomes.every((outcome) => outcome.status === "imported" && outcome.droppedHeldBy === undefined)).toBe(true);
       expect(getFactById(db, OLDER)?.held_by).toBe(NEWER);
     } finally {
