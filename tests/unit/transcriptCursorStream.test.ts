@@ -14,7 +14,7 @@ import {
 } from "../../src/sessionScan.js";
 import { openStorage } from "../../src/storage.js";
 
-// PROVENANCE HAND-DERIVED: line shape as stopHookIncremental.test.ts writes it.
+// PROVENANCE FORMAT-DERIVED: Claude Code's JSON.stringify JSONL shape, as in stopHookIncremental.test.ts.
 
 // Offsets come from the lengths the test wrote, never from the reader under test.
 
@@ -57,6 +57,24 @@ describe("streamed transcript reads", () => {
     db.close();
     vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("accepts an escaped-type user line whose role is plain (the prefilter is a superset)", () => {
+    // The bare-bytes prefilter is a superset; JSON.parse decodes the escaped type. HAND-DERIVED.
+    const escapedType = '{"type":"\\u0075ser",' + '"timestamp":"2026-11-01T08:00:00.000Z",' +
+      '"message":{"role":"user","content":"Always keep diffs small and focused."}}\n';
+    writeFileSync(transcript, escapedType + userLine("Never commit generated lock files by hand."));
+    const turns = texts(readTranscriptFrom(transcript, undefined));
+    expect(turns).toEqual(["Always keep diffs small and focused.", "Never commit generated lock files by hand."]);
+  });
+
+  it("skips a user line with every user byte escaped (known limit of the bare-bytes prefilter)", () => {
+    // Known limit: bare "user" prefilter skips a line with every user byte escaped. HAND-DERIVED.
+    const escapedAll = '{"type":"\\u0075ser",' + '"timestamp":"2026-11-01T08:00:00.000Z",' +
+      '"message":{"role":"\\u0075ser","content":"Always keep diffs small and focused."}}\n';
+    writeFileSync(transcript, escapedAll + userLine("Never commit generated lock files by hand."));
+    const turns = texts(readTranscriptFrom(transcript, undefined));
+    expect(turns).toEqual(["Never commit generated lock files by hand."]);
   });
 
   it("joins a line that spans many chunks in work linear in the file size", () => {

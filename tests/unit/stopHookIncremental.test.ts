@@ -9,7 +9,7 @@ import { primeHookStdin } from "../../src/hook-envelope.js";
 import { fileTranscriptSuggestions } from "../../src/sessionCapture.js";
 import { openStorage } from "../../src/storage.js";
 
-// PROVENANCE HAND-DERIVED: JSON.stringify line shapes that userTurnText reads (src/sessionScan.ts:84-133).
+// PROVENANCE FORMAT-DERIVED: Claude Code's JSON.stringify JSONL shape; real transcripts carry "type":"user".
 
 // Counts disk bytes read while `armed`: work done, not elapsed time. `failNextRead` fails the next read.
 const io = vi.hoisted(() => ({ armed: false, bytes: 0, failNextRead: false }));
@@ -102,7 +102,7 @@ describe("Stop-hook transcript filing reads only what is new", () => {
     io.armed = false;
 
     expect(second.length).toBe(1);
-    // The file is about 4 MB; the new turn is about 100 bytes. A budget of 64 KB covers the new bytes plus the head fingerprint.
+    // The file is about 4 MB, the new turn about 100 bytes; a 64 KB budget covers the new bytes and the head.
     expect(io.bytes).toBeLessThan(64 * 1024);
   });
 

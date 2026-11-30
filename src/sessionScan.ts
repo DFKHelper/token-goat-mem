@@ -30,7 +30,7 @@ const TRIGGERS: readonly Trigger[] = [
 /** Discourse openers skipped when looking for a trigger, so the anchors stay anchored. Measured against seven ordinary phrasings of a durable preference, the `^` anchors matched one. Every miss was a sentence that opens with a filler word and then says exactly what the anchored form says ("Please always run the linter"). Relaxing the anchor to a substring search would fix those and reintroduce the false positives the anchor exists to stop ("I never got that to work"), so this is a closed list instead: the trigger still has to be the very next thing said, and only these specific words may precede it. Skipping is for *matching* only -- the stored text is the whole sentence, because a fact whose text was quietly edited is a fact the user never said. */
 const DISCOURSE_PREFIX = /^(?:(?:please|also|so|ok|okay|note(?: that)?)[,:]?\s+)+/iu;
 
-/** Upper bound on user turns examined, counted from the end of the transcript. The Stop hook fires at the end of every assistant turn, so a long session re-scans the same history repeatedly. Duplicate candidates are already discarded by the caller, so this bound caps how many turns are extracted and screened, not how much is read. A caller that passes a {@link TranscriptCursor} reads only the bytes appended since its last read; a caller that does not reads the whole file, streamed in chunks. */
+/** Upper bound on user turns extracted and screened, from the end. Caps extraction, not bytes read. */
 export const MAX_SCANNED_TURNS = 200;
 
 /** Longest candidate kept. A fact that does not fit here is prose, not a durable statement. */
@@ -227,7 +227,7 @@ const CHECKPOINT_BYTES = 64 * 1024 * 1024;
 /** limit: window text over 8 MiB skips that checkpoint. revisit-when: a real run logs skipped checkpoints. */
 const CHECKPOINT_WINDOW_TEXT_BYTES = 8 * 1024 * 1024;
 
-/** Bytes every user turn's line holds: `type` is written as `"user"` (userTurnText checks it). Other lines are not parsed. */
+/** Bytes every user turn's line holds: the plain `type` and `user` text that parseLine prefilters on. */
 const USER_TYPE_BYTES = Buffer.from('"user"');
 
 /** Bytes requested per `readSync` while a transcript is streamed. */
@@ -246,11 +246,11 @@ export interface TranscriptCursor {
   readonly headLength: number;
   readonly tail: string;
   readonly tailLength: number;
-  /** The window a checkpoint saw in its pass, so a resumed pass files the same turns. Absent on a completed pass. */
+  /** The window a checkpoint saw, so a resumed pass files the same turns. Absent on a completed pass. */
   readonly window?: readonly TranscriptWindowTurn[];
 }
 
-/** One user turn in the window a read returns. `turnIndex` is its position in the whole transcript, so the same turn carries the same provenance pointer on every run. */
+/** A user turn in a read's window; `turnIndex` counts from the whole transcript, so its pointer is stable. */
 export interface TranscriptWindowTurn {
   readonly text: string;
   readonly capturedAt: string | undefined;
@@ -288,7 +288,7 @@ function fingerprintRange(fd: number, position: number, length: number): string 
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Parses one JSONL line; `undefined` for a blank, malformed, unreadable or non-user line (no USER_TYPE_BYTES). */
+/** Parses one JSONL line; `undefined` for a blank, malformed, unreadable or non-user line. */
 function parseLine(line: Buffer): unknown {
   if (!line.includes(USER_TYPE_BYTES)) {
     return undefined;
@@ -301,7 +301,7 @@ function parseLine(line: Buffer): unknown {
   }
 }
 
-/** Whether a cursor holds usable values: non-negative integers, fingerprints within their caps, a tail within its offset. */
+/** Whether a cursor's values are usable: non-negative integers, fingerprints and tail within caps. */
 function isUsableCursor(cursor: TranscriptCursor): boolean {
   const counts = [cursor.offset, cursor.userTurns, cursor.headLength, cursor.tailLength];
   return (
@@ -397,7 +397,7 @@ function scanBytes(
     const consumeEntry = (entry: unknown): void => {
       const text = userTurnText(entry);
       if (text !== undefined && text.trim().length > 0) {
-        // The timestamp comes from the same parsed entry. A missing, malformed, or invalid one falls back to undefined, which the capture logic treats as "now"; `stored_at` (the moment of the scan) is a separate column.
+        // From the same parsed entry; a missing or invalid one is undefined, which capture reads as "now".
         window.push({ text, capturedAt: extractTimestampFromEntry(entry), turnIndex: userTurns });
         if (window.length > MAX_SCANNED_TURNS) {
           window.shift();
@@ -476,7 +476,7 @@ export function candidatesFromWindow(window: readonly TranscriptWindowTurn[]): C
   return candidates.map((candidate) => ({ ...candidate, turnIndex: window[candidate.turnIndex]?.turnIndex ?? candidate.turnIndex }));
 }
 
-/** Reads a JSONL transcript and returns its candidates. Never throws: an unreadable, missing, or malformed transcript yields no candidates. A Stop hook that fails is a hook that interrupts the user's session for a background convenience, which is the opposite of the fail-open contract the rest of the seam keeps. Malformed *lines* are skipped individually rather than abandoning the file, because a transcript being appended to as we read can legitimately end mid-line. */
+/** Reads a JSONL transcript's candidates. Never throws; a malformed line is skipped, not the file. */
 export function scanTranscript(transcriptPath: string): Candidate[] {
   try {
     return candidatesFromWindow(readTranscriptFrom(transcriptPath, undefined).window);

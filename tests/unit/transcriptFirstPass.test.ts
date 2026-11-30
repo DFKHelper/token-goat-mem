@@ -9,13 +9,13 @@ import { fileTranscriptSuggestions } from "../../src/sessionCapture.js";
 import { readTranscriptFrom, type TranscriptCursor, type TranscriptRead } from "../../src/sessionScan.js";
 import { openStorage } from "../../src/storage.js";
 
-// PROVENANCE HAND-DERIVED: JSON.stringify lines; type "user" per userTurnText (src/sessionScan.ts:84-133).
+// PROVENANCE FORMAT-DERIVED: Claude Code's JSON.stringify JSONL shape; real transcripts carry "type":"user".
 
 const ONE_MIB = 1024 * 1024;
 const FINGERPRINT_BYTES = 4096;
 const SECOND_USER_TURN = "Never push directly to the main branch without a reviewed pull request.";
 
-// Counts reads while `armed`. `failRead` throws on the first readSync it matches, then clears; `failFstatOnce` throws on the next fstat.
+// Counts reads while `armed`. `failRead` throws once on a matching readSync; `failFstatOnce` once on fstat.
 const io = vi.hoisted(() => ({
   armed: false,
   bytes: 0,
@@ -201,7 +201,7 @@ describe("first pass checkpoints its cursor and a killed pass resumes there", ()
       });
     // The second read chunk starts at 1 MiB: the kill lands after the first chunk's checkpoints were written.
     io.failRead = (position) => position === ONE_MIB;
-    // The read error is swallowed as a fail-open skip, so the pass returns; the kill is confirmed by the consumed injection.
+    // A swallowed read error is a fail-open skip: the pass returns, and the consumed injection proves it.
     run();
     expect(io.failRead).toBeUndefined();
     const row = db.prepare("SELECT value FROM meta WHERE key LIKE 'transcript_cursor:%'").get();

@@ -23,7 +23,7 @@ export interface FileTranscriptOptions {
   readonly scope: Exclude<FactScope, "path">;
   /** The host the caller named (`--host`); omitted means detect from the environment. Validated by `resolveCaptureContext`. */
   readonly capturedHost?: string;
-  /** Read only the bytes appended since the last read, and store the stop point. Stop and PreCompact set it. */
+  /** Read only bytes appended since the last read, and store the stop point. Stop and PreCompact set it. */
   readonly incremental?: boolean;
   /** Bytes between first-pass checkpoints of an incremental read. Defaults to 64 MiB. */
   readonly checkpointEvery?: number;
@@ -41,7 +41,7 @@ export function fileTranscriptSuggestions(db: Database.Database, options: FileTr
       onCheckpoint: options.incremental === true ? (state) => writeTranscriptCursor(db, key, state) : undefined,
     });
   } catch {
-    // An unreadable transcript yields nothing rather than an error: the hook path must fail open, as `scanTranscript` does.
+    // An unreadable transcript yields nothing, not an error: the hook path fails open, as scanTranscript does.
     return kept;
   }
   for (const candidate of candidatesFromWindow(read.window)) {
@@ -80,19 +80,19 @@ export function fileTranscriptSuggestions(db: Database.Database, options: FileTr
       throw error;
     }
   }
-  // Stored only after every candidate has been filed: a run that throws part-way leaves the cursor behind, and the next run re-reads the same bytes. Re-filing is idempotent because a text already in the store is a restatement, not a new fact.
+  // Stored after all candidates are filed: a part-way throw keeps the old cursor, and re-filing is idempotent.
   if (options.incremental === true) {
     writeTranscriptCursor(db, key, read.next);
   }
   return kept;
 }
 
-/** The `meta` key a transcript's read cursor is stored under: a hash of its resolved path, so the key has a fixed length whatever the path. */
+/** The `meta` key a transcript's read cursor is stored under: a hash of its resolved path, fixed length. */
 function transcriptCursorKey(transcriptPath: string): string {
   return `transcript_cursor:${createHash("sha256").update(resolve(transcriptPath)).digest("hex")}`;
 }
 
-/** The cursor a previous incremental read stored, or `undefined` when there is none or it does not parse. An unusable cursor costs one full read, never a wrong one. */
+/** The stored cursor, or `undefined` when none or unparseable. An unusable cursor costs one full read. */
 function readTranscriptCursor(db: Database.Database, key: string): TranscriptCursor | undefined {
   try {
     const row = db.prepare<[string], { value: string }>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -120,7 +120,7 @@ function readTranscriptCursor(db: Database.Database, key: string): TranscriptCur
   }
 }
 
-/** The checkpointed window, or `undefined` when any turn is malformed: a bad window costs one full read, never a wrong one. */
+/** The checkpointed window, or `undefined` when any turn is malformed: a bad window costs one full read. */
 function readWindow(value: unknown): TranscriptWindowTurn[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
