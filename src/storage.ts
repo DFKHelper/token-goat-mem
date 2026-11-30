@@ -462,12 +462,15 @@ export function isHeldByScreen(db: Db, factId: string, options: { readonly injec
 
 /** Records the read-time hold a recall applied to `fact` (ruling 118): one `capture_held_injection` row, unless the fact already carries an unreleased hold, so a repeat recall writes none. Writes the audit row only; the stored status is never changed. Returns whether a row was written. */
 export function recordReadTimeHold(db: Db, fact: Fact): boolean {
-  if (isHeldByScreen(db, fact.id)) {
-    return false;
-  }
-  const hold = injectionHoldFor(fact);
-  insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: fact.id, detail: `held at read time while contested: ${hold?.reason ?? "unknown"}` });
-  return true;
+  const tx = db.transaction((): boolean => {
+    if (isHeldByScreen(db, fact.id)) {
+      return false;
+    }
+    const hold = holdReasonFor(fact) ?? capturedInjectionHold(fact);
+    insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: fact.id, detail: `held at read time while contested: ${hold?.reason ?? "unknown"}` });
+    return true;
+  });
+  return tx.immediate(); // read-then-write under WAL (isHeldByScreen reads); see insertFact.
 }
 
 /** Whether a person promoted `factId` in `mem review` and nothing has held it since: the newest of its `capture_held_injection` and `review_promote` rows is the promote. What `mem export` records as `approved_by`. */
@@ -476,6 +479,17 @@ export function isApprovedByReview(db: Db, factId: string): boolean {
     .prepare<[string, string], { event: string }>("SELECT event FROM audit_log WHERE fact_id = ? AND event IN (?, 'review_promote') ORDER BY rowid")
     .all(factId, INJECTION_HOLD_EVENT);
   return rows.at(-1)?.event === "review_promote";
+}
+
+/** The injection-shaped hold on the captured project, host or model, each screened alone as an anchor with empty text, as `uncoveredFieldHold` does in injectionScreen.ts. */
+function capturedInjectionHold(fact: Fact): ReturnType<typeof injectionHoldFor> {
+  for (const anchor of [fact.captured_project, fact.captured_host, fact.captured_model]) {
+    const hold = injectionHoldFor({ text: "", kind: fact.kind, source_type: fact.source_type, anchor });
+    if (hold !== null) {
+      return hold;
+    }
+  }
+  return null;
 }
 
 /** The status a reinstatement (a narrowing release, a contradiction reinstatement) may give `factId`: `pending` instead of `active` or `pinned` while the injection screen still holds it, so no automatic path lifts a held row into circulation. Any other status passes through. */
@@ -488,7 +502,7 @@ export function reinstatementStatus(db: Db, factId: string, status: FactStatus):
   }
   // A row the screen never saw (stored before it existed, or written raw) is screened on its text now, and a hit holds it with the audit row a held capture writes.
   const fact = getFactById(db, factId);
-  const hold = fact === undefined ? null : injectionHoldFor(fact);
+  const hold = fact === undefined ? null : (holdReasonFor(fact) ?? capturedInjectionHold(fact));
   if (hold === null) {
     return status;
   }

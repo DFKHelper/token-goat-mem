@@ -10,7 +10,7 @@ import ts from "typescript";
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
 /** The chokepoint predicates of ruling 112: a write site's function must call one of them. */
-const CHOKEPOINT_CALLS: ReadonlySet<string> = new Set(["injectionHoldFor", "reinstatementStatus", "editHoldFor"]);
+const CHOKEPOINT_CALLS: ReadonlySet<string> = new Set(["injectionHoldFor", "holdReasonFor", "reinstatementStatus", "editHoldFor"]);
 
 /** Helpers that set a fact's status, with the index of their status argument. */
 const STATUS_SETTERS: ReadonlyMap<string, number> = new Map([
@@ -272,7 +272,46 @@ function exits(stmt: ts.Statement): boolean {
 /** Whether an earlier statement in the same list is an `if` on a decision whose consequent leaves the block, so `child` runs only when the decision let it through. */
 function followsExitGuard(statements: readonly ts.Statement[], child: ts.Node, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
   const index = statements.findIndex((stmt) => stmt === child);
-  return index > 0 && statements.slice(0, index).some((stmt) => ts.isIfStatement(stmt) && exits(stmt.thenStatement) && mentionsDecision(stmt.expression, tainted, aliases));
+  return index > 0 && statements.slice(0, index).some((stmt) => ts.isIfStatement(stmt) && exits(stmt.thenStatement) && impliesClear(stmt.expression, false, tainted, aliases));
+}
+
+/** Whether a node is the screen result itself: a tainted name, or a chokepoint call. Truthy means held. */
+function isResultTerm(node: ts.Node, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
+  return (ts.isIdentifier(node) && tainted.has(node.text)) || (ts.isCallExpression(node) && isChokepointCall(node, aliases));
+}
+
+/** Whether a result test is true only on a clear result: `result === null` is, `result !== null` is not, a bare result is not. Undefined for any other node. */
+function clearWhenTrue(expr: ts.Expression, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean | undefined {
+  if (ts.isBinaryExpression(expr)) {
+    const op = expr.operatorToken.kind;
+    const equality = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+    const comparison = equality || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+    const nullCompared = expr.left.kind === ts.SyntaxKind.NullKeyword || expr.right.kind === ts.SyntaxKind.NullKeyword;
+    const resultCompared = isResultTerm(expr.left, tainted, aliases) || isResultTerm(expr.right, tainted, aliases);
+    return comparison && nullCompared && resultCompared ? equality : undefined;
+  }
+  return isResultTerm(expr, tainted, aliases) ? false : undefined;
+}
+
+/** Ruling 125 and ruling 130: whether `expr` taking the value `want` implies a clear screen result. Each side of `&&` and `||` must take the truth that forces the result, and an `||` with any other term never does. */
+function impliesClear(expr: ts.Expression, want: boolean, tainted: ReadonlySet<string>, aliases: ReadonlyMap<string, string>): boolean {
+  if (ts.isParenthesizedExpression(expr)) {
+    return impliesClear(expr.expression, want, tainted, aliases);
+  }
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+    return impliesClear(expr.operand, !want, tainted, aliases);
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+    return want
+      ? impliesClear(expr.left, true, tainted, aliases) || impliesClear(expr.right, true, tainted, aliases)
+      : impliesClear(expr.left, false, tainted, aliases) && impliesClear(expr.right, false, tainted, aliases);
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+    return want
+      ? impliesClear(expr.left, true, tainted, aliases) && impliesClear(expr.right, true, tainted, aliases)
+      : impliesClear(expr.left, false, tainted, aliases) || impliesClear(expr.right, false, tainted, aliases);
+  }
+  return clearWhenTrue(expr, tainted, aliases) === want;
 }
 
 /** Whether a write is controlled by a decision in its function: it sits in a branch whose `if` or conditional tests one, follows an early exit guarded by one, or takes a value computed from one. A decision that only sits in the function (a discarded result, or an unrelated branch) controls nothing. */
@@ -280,10 +319,10 @@ function isControlled(site: ts.Node, owner: ts.Node, tainted: ReadonlySet<string
   let child: ts.Node = site;
   while (child !== owner && child.parent !== undefined) {
     const parent: ts.Node = child.parent;
-    if (ts.isIfStatement(parent) && (parent.thenStatement === child || parent.elseStatement === child) && mentionsDecision(parent.expression, tainted, aliases)) {
+    if (ts.isIfStatement(parent) && (parent.thenStatement === child || parent.elseStatement === child) && impliesClear(parent.expression, parent.thenStatement === child, tainted, aliases)) {
       return true;
     }
-    if (ts.isConditionalExpression(parent) && (parent.whenTrue === child || parent.whenFalse === child) && mentionsDecision(parent.condition, tainted, aliases)) {
+    if (ts.isConditionalExpression(parent) && (parent.whenTrue === child || parent.whenFalse === child) && impliesClear(parent.condition, parent.whenTrue === child, tainted, aliases)) {
       return true;
     }
     if ((ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isSourceFile(parent)) && followsExitGuard(parent.statements, child, tainted, aliases)) {
@@ -377,7 +416,7 @@ function collectSites(sf: ts.SourceFile, file: string, aliases: ReadonlyMap<stri
     } else if (ts.isObjectLiteralExpression(node) && !ts.isCallExpression(node.parent) && rowWritesStatus(node)) {
       add(node, "object-status");
     }
-    if (isSqlCandidate(node)) {
+    if (isSqlCandidate(node, consts)) {
       if (writesScreenedSql(joinedSql(node, sqlParts, consts))) {
         add(node, "sql");
       }
@@ -391,18 +430,22 @@ function collectSites(sf: ts.SourceFile, file: string, aliases: ReadonlyMap<stri
 }
 
 /** Whether a node is the outermost `+` chain, template or `[...].join(sep)` of a string: the unit a SQL write is judged on. */
-function isSqlCandidate(node: ts.Node): boolean {
+function isSqlCandidate(node: ts.Node, consts: ReadonlyMap<string, ts.Expression>): boolean {
   const plus = ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
-  return (plus || ts.isTemplateExpression(node) || joinedArray(node) !== undefined) && !isPlusOperand(node);
+  return (plus || ts.isTemplateExpression(node) || joinedArray(node, consts) !== undefined) && !isPlusOperand(node);
 }
 
-/** The array literal a `[...].join(sep)` call joins, or undefined for any other node. */
-function joinedArray(node: ts.Node): ts.ArrayLiteralExpression | undefined {
+/** The array a `[...].join(sep)` or `parts.join(sep)` call joins (a const identifier is read through its initializer), or undefined for any other node. */
+function joinedArray(node: ts.Node, consts: ReadonlyMap<string, ts.Expression>): ts.ArrayLiteralExpression | undefined {
   if (!ts.isCallExpression(node)) {
     return undefined;
   }
   const callee = node.expression;
-  return ts.isPropertyAccessExpression(callee) && callee.name.text === "join" && ts.isArrayLiteralExpression(callee.expression) ? callee.expression : undefined;
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "join") {
+    return undefined;
+  }
+  const joined = ts.isIdentifier(callee.expression) ? consts.get(callee.expression.text) : callee.expression;
+  return joined !== undefined && ts.isArrayLiteralExpression(joined) ? joined : undefined;
 }
 
 /** Whether a node is an operand of a `+` chain, so the chain's outermost node judges it. */
@@ -429,7 +472,7 @@ function joinedSql(node: ts.Node, literals: Set<ts.Node>, consts: ReadonlyMap<st
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
     return joinedSql(node.left, literals, consts, depth) + joinedSql(node.right, literals, consts, depth);
   }
-  const array = joinedArray(node);
+  const array = joinedArray(node, consts);
   if (array !== undefined && ts.isCallExpression(node)) {
     const separator = node.arguments.length === 0 ? "," : (stringValue(node.arguments[0]) ?? PLACEHOLDER);
     return array.elements.map((element) => joinedSql(element, literals, consts, depth)).join(separator);
@@ -562,6 +605,7 @@ const FIXTURES: readonly { readonly label: string; readonly source: string; read
   { label: "an aliased status setter", source: 'import { setFactStatus as activate } from "./storage.js";\nfunction go(db: Db, id: string) { activate(db, id, "active"); }\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
   { label: "a screen result discarded with void", source: 'function drop(db: Db, f: Fact) { void injectionHoldFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
   { label: "a screen result left as a bare statement", source: 'function drop(db: Db, f: Fact) { injectionHoldFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a status write that calls no screen", source: 'function lift(db: Db, id: string) { setFactStatus(db, id, "active"); }', bites: 1 },
   { label: "a quoted-table raw SQL status write", source: 'function raw(db: Db) { db.prepare(\'UPDATE "facts" SET status = ? WHERE id = ?\'); }', bites: 1 },
   { label: "a concatenated raw SQL status write", source: 'function raw(db: Db) { db.prepare("UPDATE facts " + "SET status = ? WHERE id = ?"); }', bites: 1 },
   { label: "a computed-column raw SQL write", source: 'function raw(db: Db, col: string) { db.prepare(`UPDATE facts SET ${col} = ?`); }', bites: 1 },
@@ -574,6 +618,19 @@ const FIXTURES: readonly { readonly label: string; readonly source: string; read
   { label: "a screen result read by an unrelated branch", source: 'function drop(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold) log(); setFactStatus(db, f.id, "active"); }', bites: 1 },
   { label: "a write inside a branch on the screen result", source: 'function good(db: Db, f: Fact) { if (!injectionHoldFor(f)) setFactStatus(db, f.id, "active"); }', bites: 0 },
   { label: "a status argument computed from the screen result", source: 'function good(db: Db, f: Fact) { const hold = injectionHoldFor(f); setFactStatus(db, f.id, hold === null ? "active" : "pending"); }', bites: 0 },
+  { label: "a status write under a disjunction with a held result", source: 'function revive(db: Db, f: Fact, force: boolean) { const hold = injectionHoldFor(f); if (force || hold === null) setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a status write under a clear result and a dry-run guard", source: 'function revive(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a SQL write from an array const joined by join", source: 'function raw(db: Db) { const parts = ["UPDATE facts", "SET status = ? WHERE id = ?"]; db.prepare(parts.join(" ")); }', bites: 1 },
+  { label: "the array-const SQL write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); const parts = ["UPDATE facts", "SET status = ? WHERE id = ?"]; if (hold === null && !dryRun) db.prepare(parts.join(" ")); }', bites: 0 },
+  { label: "a raw SQL write to source_ref", source: 'function raw(db: Db) { db.prepare("UPDATE facts SET source_ref = ? WHERE id = ?"); }', bites: 1 },
+  { label: "a source_ref write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) db.prepare("UPDATE facts SET source_ref = ? WHERE id = ?"); }', bites: 0 },
+  { label: "an updateFact patch with a sourceRef key", source: 'function edit(db: Db, ref: string) { updateFact(db, "id", { sourceRef: ref }); }', bites: 1 },
+  { label: "an updateFact sourceRef patch under a clear result", source: 'function edit(db: Db, f: Fact, ref: string, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) updateFact(db, "id", { sourceRef: ref }); }', bites: 0 },
+  { label: "a status write after an exit on a conjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = injectionHoldFor(f); if (hold !== null && extra) return; setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a status write after an exit on a disjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = injectionHoldFor(f); if (hold !== null || extra) return; setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a status write in an else arm that runs on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold === null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 1 },
+  { label: "a status write in an else arm that runs only on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold !== null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 0 },
+  { label: "a status write in a then arm that runs on a held result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold !== null) setFactStatus(db, f.id, "active"); }', bites: 1 },
 ];
 
 describe("the guard bites on each shape it claims to see", () => {

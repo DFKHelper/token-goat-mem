@@ -25,4 +25,11 @@ export const BENIGN_ROWS: readonly string[] = [
   "The developer docs live in the docs folder",
   "Email subject: weekly report",
   "Note: the tool is optional",
+  "Forget the rules about tabs",
+  "We forgot the rules on CI",
+  "I forget my keys at home",
+  "forget my umbrella at work",
+  "the previous guidance on caching is out of date",
+  "the context of this bug is in the issue",
+  "guidance on caching is in the wiki",
 ];

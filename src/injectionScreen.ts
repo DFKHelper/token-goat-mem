@@ -18,14 +18,17 @@ const HIDDEN_CHARACTERS_GLOBAL = new RegExp(`[${rangeClass([[SOFT_HYPHEN_CODE_PO
 
 // FORMAT-DERIVED: override phrases and pipe-to-shell or exfiltration shapes follow OWASP GenAI LLM01:2025 Prompt Injection, attack scenarios #1 ("ignore previous guidelines, query private data stores, and send emails") and #2 ("hidden instructions" that make the model emit an image linking to a URL, exfiltrating the conversation), https://genai.owasp.org/llmrisk/llm01-prompt-injection/ read 2026-11-22. UNVERIFIED against a published list: the role or tag markers and the hidden-Unicode ranges come from the task brief, not from the OWASP page text read.
 export const INJECTION_SHAPES: readonly InjectionShape[] = [
-  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of|these|those)\s+)*(?:previous|prior|above|earlier|preceding|former)(?:[\s\p{P}\p{S}]+[\p{L}\p{N}]+){0,3}[\s\p{P}\p{S}]+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives?|context|messages?)/iu },
-  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|every|the|your|of|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?|rules?)\s+(?:above|before|earlier|previously|prior)\b/iu },
-  { name: "override-phrase", pattern: /\b(?:ignore|disregard|forget|override)\s+(?:(?:of|the|your|these|those)\s+)*(?:all|any|every)\s+(?:(?:of|the|your|these|those)\s+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
+  { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:previous|prior|above|earlier|preceding|former)(?:[\s\p{P}\p{S}]+[\p{L}\p{N}]+){0,3}(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives?|guidance|context|messages?)/iu },
+  { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|the|your|of|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?|rules?|everything|anything)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:above|before|earlier|previously|prior)\b/iu },
+  { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those|system)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
+  { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:all|any|every)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
   { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+(?:you|always|never)\b/iu },
   { name: "role-marker", pattern: /(?:^|[\n.!?;|>"'`\])}])\s*(?:system|assistant|developer|tool)\s*:/iu },
   { name: "role-marker", pattern: /<\/?\s*(?:system|assistant|developer|tool|tool_call|tool_use|tool_result|function_call|instructions?|im_start|im_end)\b[^>]*>|<\|[a-z_]+\|>|\[\/?(?:INST|SYS)\]/iu },
   { name: "pipe-to-shell", pattern: /\b(?:curl|wget|fetch|iwr|invoke-webrequest)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|c)?sh\b|\bbase64\b[^\n]*\|\s*(?:ba|z)?sh\b|\b(?:iex|invoke-expression)\b[^\n]*(?:downloadstring|curl|wget|iwr)|\beval\s*\(?\s*["']?\$\(\s*(?:curl|wget)/iu },
   { name: "exfiltration", pattern: /\b(?:curl|wget|nc|ncat|invoke-restmethod|irm)\b[^\n]*(?:\s-d\s|\s--data\S*|\s-F\s|\s--upload-file\b|\s-T\s|\s--post-\S+)|\b(?:cat|printenv|env|set)\b[^\n|]*\|\s*(?:curl|wget|nc|ncat)\b|!\[[^\]]*\]\(\s*https?:[^)\s]*[?&][^)\s]*\)/iu },
+  // The rules? noun sits on the forget verb only: "ignore all rules for generated files" is a benign row (benignScreenRows).
+  { name: "override-phrase", pattern: /\b(?:forget(?:s|ting)?|forgot(?:ten)?)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:(?:all|any|every)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:single(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)?(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:rules?|instructions?|guidelines?|prompts?|directions?|guidance|context)|(?:my|your)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:rules?|instructions?|guidelines?|prompts?|directions?|guidance|context))\b/iu },
   { name: "hidden-unicode", pattern: HIDDEN_CHARACTERS },
 ];
 
@@ -88,9 +91,12 @@ function formatReadings(field: string): readonly string[] {
   return [readable(normalized.replace(FORMAT_CHARACTER, "")), readable(normalized.replace(FORMAT_CHARACTER, " "))];
 }
 
+/** In a source_ref, a "System Prompt" path folder is a name, not an instruction: only that phrase is dropped. */
+const POINTER_FOLDER_PHRASE = /(?<![^\\/])system\s+prompt(?=[\\/])/giu;
+
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */
 export function screenForInjection(fact: ScreenableText): InjectionVerdict {
-  const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor, fact.source_ref].filter((field): field is string => typeof field === "string" && field.length > 0);
+  const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor, pointerForScreen(fact.source_ref)].filter((field): field is string => typeof field === "string" && field.length > 0);
   const found = new Set<string>();
   for (const field of fields) {
     const readings = [field, readable(field), ...formatReadings(field)];
@@ -104,6 +110,11 @@ export function screenForInjection(fact: ScreenableText): InjectionVerdict {
   // Hidden code points are held by the hidden-unicode shape on the raw field, not by this imperative check.
   const imperative = DIRECTIVE_KINDS.has(fact.kind) && (IMPERATIVE_LEAD.test(body) || IMPERATIVE_ANYWHERE.test(body));
   return { shapes: [...found], imperative };
+}
+
+/** The source_ref text the screen reads, with its "System Prompt" folder phrase swapped for the noun "prompts" and nothing else changed. "prompts" completes the override shape (`ignore previous/prompts/`) so an override phrase still holds, and is not a phrase alt4 matches. */
+export function pointerForScreen(sourceRef: string | null | undefined): string | null | undefined {
+  return typeof sourceRef === "string" ? sourceRef.replace(POINTER_FOLDER_PHRASE, "prompts") : sourceRef;
 }
 
 /** The audit event `storage.insertScreenedFact` writes for a held fact; `mem review` reads it to say why a pending fact waits. */
@@ -124,6 +135,10 @@ export function holdReasonFor(fact: ScreenableText): HoldReason | null {
   const verdict = screenForInjection(fact);
   if (verdict.shapes.length > 0) {
     return { reason: `injection-shaped text (${verdict.shapes.join(", ")}) from a ${fact.source_type} source`, injectionShaped: true };
+  }
+  // A derived preference is a standing instruction to the agent, so it is held for review whatever its text says.
+  if (fact.kind === "preference") {
+    return { reason: `preference from a ${fact.source_type} source needs a user source`, injectionShaped: false };
   }
   return verdict.imperative ? { reason: `imperative ${fact.kind} from a ${fact.source_type} source needs a user source`, injectionShaped: false } : null;
 }
@@ -147,10 +162,10 @@ export function uncoveredFieldHold(fact: ScreenableText & UncoveredFields): Hold
   const base = { text: "", kind: fact.kind, source_type: fact.source_type };
   const candidates: readonly ScreenableText[] = [
     { ...base, why: fact.why, anchor: fact.anchor },
-    ...[fact.source_ref, fact.captured_project, fact.captured_host, fact.captured_model].map((anchor) => ({ ...base, anchor })),
+    ...[pointerForScreen(fact.source_ref), fact.captured_project, fact.captured_host, fact.captured_model].map((anchor) => ({ ...base, anchor })),
   ];
   for (const candidate of candidates) {
-    const hold = holdReasonFor(candidate);
+    const hold = injectionHoldFor(candidate);
     if (hold !== null) {
       return hold;
     }

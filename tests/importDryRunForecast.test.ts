@@ -68,8 +68,18 @@ describe("mem import --from-json --dry-run forecast", () => {
     expect(storedStatuses()).toEqual(["pending"]);
   });
 
-  it("an untouched export that is plain forecasts neither a hold nor a drop beyond the untagged note", async () => {
+  it("an untouched export that is a plain preference forecasts the hold a fresh store applies", async () => {
     await runCli(["remember", PLAIN, "--kind", "preference", "--root", source]);
+    const exported = await runCli(["export"]);
+    const path = join(scratch, "plain-preference.json");
+    writeFileSync(path, exported.stdout, "utf8");
+    vi.stubEnv("TOKEN_GOAT_MEM_HOME", target);
+    const dry = await runCli(["import", "--from-json", path, "--root", source, "--dry-run"]);
+    expect(dry.stdout).toContain("held pending");
+  });
+
+  it("an untouched export that is plain forecasts neither a hold nor a drop beyond the untagged note", async () => {
+    await runCli(["remember", PLAIN, "--kind", "fact", "--root", source]);
     const exported = await runCli(["export"]);
     const path = join(scratch, "plain.json");
     writeFileSync(path, exported.stdout, "utf8");

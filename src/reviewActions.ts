@@ -40,8 +40,8 @@ export function reconcileContradictions(db: Database.Database, event: string): r
   const pool = listFacts(db, { status: ["active", "pinned", "contested"] });
   const { updates } = detectContradictions(pool);
   for (const update of updates) {
-    // A reinstatement of a contested row never lifts one the injection screen still holds; a transition into contested or superseded is not a lift and passes through.
-    const nextStatus = update.previousStatus === "contested" ? reinstatementStatus(db, update.factId, update.nextStatus) : update.nextStatus;
+    // A lift to active or pinned never clears a row the injection screen still holds, whatever its previous status; a transition into contested or superseded passes through.
+    const nextStatus = reinstatementStatus(db, update.factId, update.nextStatus);
     const detail = nextStatus === update.nextStatus ? update.reason : `held ${nextStatus} by the injection screen instead of ${update.nextStatus}`;
     setStatusWithAudit(db, update.factId, nextStatus, event, detail);
   }
@@ -75,65 +75,69 @@ function withReason(detail: string, reason: string | undefined): string {
 
 /** `mem review --promote <id>`: accept a withheld fact. For a `pending` fact that means activating it, keyed first when `key` is given. For a `contested` one it means declaring it the winner of its ambiguous contradiction, which requires superseding exactly its bucket rivals -- without that, the next detection pass would find the same tied precedence and re-contest the whole group, making the promotion silently self-undoing. The winner returns to `prior_status` where that was `pinned`, so resolving a contradiction never quietly discards a user's pin. */
 export function promotePending(db: Database.Database, id: string, reason?: string, key?: PromotionKey): PromotionOutcome {
-  const fact = resolveIdArgOrThrow(db, id);
-  // `detectContradictions` is run over the same pool `formatReview` derives its `contested` bucket from -- active/pinned/contested -- and read before any status is written below, for the same reason the old contested-only read had to come first: `fact` must still be part of the population its rivals are drawn from. A precedence tie that ties on `captured_at` and provenance is *shown* as contested by `formatReview` without ever persisting `contested` on either side (nothing between detection and display writes it), so gating this solely on `fact.status` left the exact facts `mem review` told the user to resolve unreachable by the command it told them to resolve them with. Deriving live, the way `formatReview` does, is the one-source-of-truth fix rather than a second definition of "contested" that could drift from it.
-  const detectionPool = listFacts(db, { status: ["active", "pinned", "contested"] });
-  const { groups } = detectContradictions(detectionPool);
-  const liveContestedGroup = groups.find(
-    (group) => group.resolution === "contested" && group.factIds.includes(fact.id)
-  );
-  const isContested = fact.status === "contested" || liveContestedGroup !== undefined;
-  if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested) {
-    throw new UsageError(
-      `fact ${fact.id} is not pending or contested (status=${fact.status}) -- only withheld facts can be promoted`
+  // BEGIN IMMEDIATE: the pending or contested decision and every status write it gates commit together.
+  const decision = db.transaction(() => {
+    const fact = resolveIdArgOrThrow(db, id);
+    // `detectContradictions` is run over the same pool `formatReview` derives its `contested` bucket from -- active/pinned/contested -- and read before any status is written below, for the same reason the old contested-only read had to come first: `fact` must still be part of the population its rivals are drawn from. A precedence tie that ties on `captured_at` and provenance is *shown* as contested by `formatReview` without ever persisting `contested` on either side (nothing between detection and display writes it), so gating this solely on `fact.status` left the exact facts `mem review` told the user to resolve unreachable by the command it told them to resolve them with. Deriving live, the way `formatReview` does, is the one-source-of-truth fix rather than a second definition of "contested" that could drift from it.
+    const detectionPool = listFacts(db, { status: ["active", "pinned", "contested"] });
+    const { groups } = detectContradictions(detectionPool);
+    const liveContestedGroup = groups.find(
+      (group) => group.resolution === "contested" && group.factIds.includes(fact.id)
     );
-  }
-  if (isContested && key !== undefined) {
-    throw new UsageError(`fact ${fact.id} is contested, so it is already keyed -- use \`mem edit ${fact.id} --subject <key> --value <value>\` to change its key`);
-  }
-  if (isContested) {
-    // A fact whose persisted status is still `contested` but which no longer sits in a live contested group (its rival was forgotten or edited away) has no rivals to supersede here -- that reinstatement is `reconcileContradictions`'s job, not this command's.
-    const rivals =
-      liveContestedGroup !== undefined
-        ? detectionPool.filter((other) => other.id !== fact.id && liveContestedGroup.factIds.includes(other.id))
-        : [];
-    const restored: FactStatus = fact.prior_status === "pinned" ? "pinned" : "active";
-    setStatusWithAudit(
-      db,
-      fact.id,
-      restored,
-      "review_promote",
-      withReason(`resolved contested contradiction in this fact's favor via explicit review (restored to ${restored})`, reason)
-    );
-    for (const rival of rivals) {
-      setStatusWithAudit(
-        db,
-        rival.id,
-        "superseded",
-        "review_promote",
-        withReason(
-          `${SUPERSEDED_BY_FACT_PREFIX}${fact.id}: contested contradiction resolved in that fact's favor via explicit review.`,
-          reason
-        )
+    const isContested = fact.status === "contested" || liveContestedGroup !== undefined;
+    if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested) {
+      throw new UsageError(
+        `fact ${fact.id} is not pending or contested (status=${fact.status}) -- only withheld facts can be promoted`
       );
     }
-    // A contested fact is keyed by construction -- it only reached a contradiction group by having a subject -- so the unkeyed caveat below cannot apply to this branch.
-    return { id: fact.id };
-  }
-  if (key === undefined) {
-    setStatusWithAudit(db, fact.id, "active", "review_promote", withReason("promoted pending fact to active via explicit review", reason));
-  } else {
-    // Keying, activation, and the contradiction pass the new key makes the fact eligible for commit together, so no reader sees it keyed but pending or active but unreconciled.
-    const tx = db.transaction((): void => {
+    if (isContested && key !== undefined) {
+      throw new UsageError(`fact ${fact.id} is contested, so it is already keyed -- use \`mem edit ${fact.id} --subject <key> --value <value>\` to change its key`);
+    }
+    if (isContested) {
+      // A fact whose persisted status is still `contested` but which no longer sits in a live contested group (its rival was forgotten or edited away) has no rivals to supersede here -- that reinstatement is `reconcileContradictions`'s job, not this command's.
+      const rivals =
+        liveContestedGroup !== undefined
+          ? detectionPool.filter((other) => other.id !== fact.id && liveContestedGroup.factIds.includes(other.id))
+          : [];
+      const restored: FactStatus = fact.prior_status === "pinned" ? "pinned" : "active";
+      setStatusWithAudit(
+        db,
+        fact.id,
+        restored,
+        "review_promote",
+        withReason(`resolved contested contradiction in this fact's favor via explicit review (restored to ${restored})`, reason)
+      );
+      for (const rival of rivals) {
+        setStatusWithAudit(
+          db,
+          rival.id,
+          "superseded",
+          "review_promote",
+          withReason(
+            `${SUPERSEDED_BY_FACT_PREFIX}${fact.id}: contested contradiction resolved in that fact's favor via explicit review.`,
+            reason
+          )
+        );
+      }
+      return { fact, isContested };
+    }
+    if (key === undefined) {
+      setStatusWithAudit(db, fact.id, "active", "review_promote", withReason("promoted pending fact to active via explicit review", reason));
+    } else {
+      // Keying, activation, and the contradiction pass the new key makes the fact eligible for commit together, so no reader sees it keyed but pending or active but unreconciled.
       const keyed = updateFact(db, fact.id, key);
       if (keyed === undefined) {
         throw new UsageError(`no such fact: ${fact.id}`);
       }
       setStatusWithAudit(db, fact.id, "active", "review_promote", withReason(`promoted pending fact to active via explicit review; keyed ${keyed.subject ?? ""}=${keyed.value ?? ""}`, reason));
       reconcileContradictions(db, "review_promote");
-    });
-    // BEGIN IMMEDIATE: `updateFact` reads before writing; see storage.insertFact.
-    tx.immediate();
+    }
+    return { fact, isContested };
+  }).immediate();
+  const { fact } = decision;
+  if (decision.isContested) {
+    // A contested fact is keyed by construction -- it only reached a contradiction group by having a subject -- so the unkeyed caveat below cannot apply to this branch.
+    return { id: fact.id };
   }
   const unkeyed = key === undefined && (fact.subject === null || fact.subject === undefined);
   return { id: fact.id, ...(unkeyed ? { note: unkeyedPromotionNote(fact.id) } : {}) };

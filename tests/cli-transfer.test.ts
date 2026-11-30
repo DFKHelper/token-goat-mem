@@ -453,12 +453,63 @@ describe("mem export --format md", () => {
 });
 
 describe("mem import --from-json (full-fidelity round-trip)", () => {
+  it("round-trips a preference into a fresh store as pending, since its tag cannot verify there", async () => {
+    const remembered = await runCli(["remember", "uses pnpm not npm", "--kind", "preference", "--subject", "package-manager", "--value", "pnpm"]);
+    const id = extractRememberedId(remembered);
+    const exported = await runCli(["export"]);
+    const exportDir = mkdtempSync(join(tmpdir(), "mem-export-pending-"));
+    const jsonPath = join(exportDir, "export.json");
+    writeFileSync(jsonPath, exported.stdout, "utf8");
+    const targetHome = mkdtempSync(join(tmpdir(), "mem-import-pending-"));
+    process.env["TOKEN_GOAT_MEM_HOME"] = targetHome;
+    try {
+      const imported = await runCli(["import", "--from-json", jsonPath]);
+      expect(imported.exitCode).toBe(0);
+      const restored = JSON.parse((await runCli(["export"])).stdout) as ExportEnvelope;
+      expect(restored.facts.find((fact) => fact.id === id)?.status).toBe("pending");
+    } finally {
+      process.env["TOKEN_GOAT_MEM_HOME"] = home;
+      rmSync(targetHome, { recursive: true, force: true });
+      rmSync(exportDir, { recursive: true, force: true });
+    }
+  });
+
+  it("round-trips a preference's id, confidence and captured_at into a fresh store, and it stays pending", async () => {
+    const remembered = await runCli(["remember", "uses pnpm not npm", "--kind", "preference", "--subject", "package-manager", "--value", "pnpm"]);
+    const id = extractRememberedId(remembered);
+    const exported = await runCli(["export"]);
+    const originalFact = (JSON.parse(exported.stdout) as ExportEnvelope).facts.find((fact) => fact.id === id);
+    expect(originalFact).toBeDefined();
+
+    let exportDir: string | undefined;
+    const targetHome = mkdtempSync(join(tmpdir(), "mem-import-pref-fields-"));
+    process.env["TOKEN_GOAT_MEM_HOME"] = targetHome;
+    try {
+      exportDir = mkdtempSync(join(tmpdir(), "mem-export-pref-fields-"));
+      const jsonPath = join(exportDir, "export.json");
+      writeFileSync(jsonPath, exported.stdout, "utf8");
+      const imported = await runCli(["import", "--from-json", jsonPath]);
+      expect(imported.exitCode).toBe(0);
+      const restored = (JSON.parse((await runCli(["export"])).stdout) as ExportEnvelope).facts.find((fact) => fact.id === id);
+      expect(restored?.id).toBe(id);
+      expect(restored?.confidence).toBe(originalFact?.confidence);
+      expect(restored?.captured_at).toBe(originalFact?.captured_at);
+      expect(restored?.status).toBe("pending");
+    } finally {
+      process.env["TOKEN_GOAT_MEM_HOME"] = home;
+      rmSync(targetHome, { recursive: true, force: true });
+      if (exportDir !== undefined) {
+        rmSync(exportDir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("round-trips a fact -- including id, status, confidence, and captured_at -- into a fresh store", async () => {
     const remembered = await runCli([
       "remember",
       "uses pnpm not npm",
       "--kind",
-      "preference",
+      "fact",
       "--subject",
       "package-manager",
       "--value",
@@ -472,13 +523,13 @@ describe("mem import --from-json (full-fidelity round-trip)", () => {
     const originalFact = envelope.facts.find((fact) => fact.id === id);
     expect(originalFact).toBeDefined();
 
-    const exportDir = mkdtempSync(join(tmpdir(), "mem-export-"));
-    const jsonPath = join(exportDir, "export.json");
-    writeFileSync(jsonPath, exported.stdout, "utf8");
-
+    let exportDir: string | undefined;
     const targetHome = mkdtempSync(join(tmpdir(), "mem-import-target-"));
     process.env["TOKEN_GOAT_MEM_HOME"] = targetHome;
     try {
+      exportDir = mkdtempSync(join(tmpdir(), "mem-export-"));
+      const jsonPath = join(exportDir, "export.json");
+      writeFileSync(jsonPath, exported.stdout, "utf8");
       const imported = await runCli(["import", "--from-json", jsonPath]);
       expect(imported.exitCode).toBe(0);
       expect(imported.stdout).toContain("imported 1 of 1 candidate fact(s)");
@@ -495,7 +546,9 @@ describe("mem import --from-json (full-fidelity round-trip)", () => {
     } finally {
       process.env["TOKEN_GOAT_MEM_HOME"] = home;
       rmSync(targetHome, { recursive: true, force: true });
-      rmSync(exportDir, { recursive: true, force: true });
+      if (exportDir !== undefined) {
+        rmSync(exportDir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -792,8 +845,26 @@ describe("mem import --from-json (full-fidelity round-trip)", () => {
 });
 
 describe("mem import summary wording (regression: must describe what was actually written)", () => {
-  it("does not claim `--from-json` imports landed as pending when their exported status was preserved", async () => {
+  it("says a preference imported into a fresh store landed as pending, since its tag cannot verify there", async () => {
     await runCli(["remember", "uses pnpm not npm", "--kind", "preference"]);
+    const exported = await runCli(["export"]);
+    const exportDir = mkdtempSync(join(tmpdir(), "mem-export-wording-pending-"));
+    const jsonPath = join(exportDir, "export.json");
+    writeFileSync(jsonPath, exported.stdout, "utf8");
+    const targetHome = mkdtempSync(join(tmpdir(), "mem-import-wording-pending-"));
+    process.env["TOKEN_GOAT_MEM_HOME"] = targetHome;
+    try {
+      const imported = await runCli(["import", "--from-json", jsonPath]);
+      expect(imported.stdout).toContain("as pending");
+    } finally {
+      process.env["TOKEN_GOAT_MEM_HOME"] = home;
+      rmSync(targetHome, { recursive: true, force: true });
+      rmSync(exportDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not claim `--from-json` imports landed as pending when their exported status was preserved", async () => {
+    await runCli(["remember", "uses pnpm not npm", "--kind", "fact"]);
     const exported = await runCli(["export"]);
     const exportDir = mkdtempSync(join(tmpdir(), "mem-export-wording-"));
     const jsonPath = join(exportDir, "export.json");

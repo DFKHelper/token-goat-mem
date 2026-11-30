@@ -397,6 +397,60 @@ describe("regression: a reaffirmable fact inserted between the read and the writ
   });
 });
 
+describe("a restatement's audit reason names the epoch it refreshed at", () => {
+  const SENTENCE = { text: "epoch reason test", kind: "preference" as const, scope: "project" as const };
+
+  function reasonFor(factId: string, event: string): string {
+    return (db.prepare("SELECT detail FROM audit_log WHERE fact_id = ? AND event = ?").get(factId, event) as { detail: string }).detail;
+  }
+
+  function epochOf(factId: string): number {
+    return (db.prepare("SELECT epoch FROM facts WHERE id = ?").get(factId) as { epoch: number }).epoch;
+  }
+
+  it("names the epoch in the reason of a live reaffirmation", () => {
+    const first = captureExplicit(db, { ...SENTENCE, root });
+    const second = captureExplicit(db, { ...SENTENCE, root });
+    expect(second.reaffirmed).toBe(true);
+    expect(reasonFor(first.fact.id, "capture_reaffirmed")).toContain(
+      `captured_at and confidence refreshed at epoch ${epochOf(first.fact.id)}`
+    );
+  });
+
+  it("names the epoch in the reason of a pending suggestion promoted by restatement", () => {
+    const suggested = captureSuggested(db, { ...SENTENCE, root });
+    // Promotion bumps the epoch again after the refresh, so the refresh's own epoch is the one bump past the suggestion's.
+    const beforeRestatement = epochOf(suggested.fact.id);
+    captureExplicit(db, { ...SENTENCE, root });
+    expect(reasonFor(suggested.fact.id, "capture_reaffirmed_pending_promoted")).toContain(
+      `captured_at and confidence refreshed at epoch ${beforeRestatement + 1}`
+    );
+  });
+});
+
+describe("a restatement's source ref is screened as a pointer, not as an anchor", () => {
+  const SENTENCE = { text: "pointer restatement test", kind: "preference" as const, scope: "project" as const };
+
+  // fixS6 row N2 (rr6): a System Prompt folder in a restated source_ref is a path name, never an injection hold.
+  it("restating a live fact with a System Prompt folder pointer is not held", () => {
+    const first = captureExplicit(db, { ...SENTENCE, root });
+    // The live row is non-user (an imported or derived fact): only a non-user source is screened by holdReasonFor.
+    db.prepare("UPDATE facts SET source_type = 'derived' WHERE id = ?").run(first.fact.id);
+    const second = captureExplicit(db, { ...SENTENCE, root, sourceRef: "docs/System Prompt/notes.md:12" });
+    expect(second.heldForReview).not.toBe(true);
+    expect(second.reaffirmed).toBe(true);
+  });
+
+  // fixS8 row (rr7 should 1): the pending-hold anchor in captureExplicit goes through pointerForScreen too.
+  it("restating a pending derived suggestion with a System Prompt folder pointer is not held", () => {
+    const sentence = { text: "Branch names are kept short in this repo", kind: "fact" as const, scope: "project" as const, root };
+    captureSuggested(db, sentence);
+    const restated = captureExplicit(db, { ...sentence, sourceRef: "docs/System Prompt/notes.md:12" });
+    expect(restated.heldForReview).not.toBe(true);
+    expect(restated.promotedFromPending).toBe(true);
+  });
+});
+
 describe("regression: different-case root paths reaffirm instead of creating duplicates", () => {
   it.runIf(process.platform === "win32")("reaffirms a fact when root differs only in case", () => {
     const upperRoot = join(root, "CaseProj");

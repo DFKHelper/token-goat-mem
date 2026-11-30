@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { captureExplicit } from "../src/capture.js";
-import { releaseLapsedHoldsIn, resolveContradictions } from "../src/contradiction.js";
+import { applyContradictionUpdates, releaseLapsedHoldsIn, resolveContradictions } from "../src/contradiction.js";
 import { retrieve } from "../src/retrieval.js";
 import { reconcileContradictions } from "../src/reviewActions.js";
 import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
@@ -73,6 +73,37 @@ describe("the read-time lapsed-hold release screens the text it reinstates (ruli
     const held: Fact = { ...seeded, status: "contested", held_by: "holder-that-is-gone" };
     const [released] = releaseLapsedHoldsIn([held], () => true);
     expect(released?.status).toBe("active");
+  });
+});
+
+describe("a derived preference stays held through the lift paths (ruling 147)", () => {
+  it("the read-time hold audit reason names the derived preference's reason, not unknown", () => {
+    const seeded = seedDerivedPreference();
+    withDb((db) => recordReadTimeHold(db, seeded));
+    const details = withDb((db) => listAuditLogForFact(db, seeded.id).map((row) => row.detail));
+    expect(details.some((detail) => detail.includes("needs a user source"))).toBe(true);
+    expect(details.some((detail) => detail.includes("unknown"))).toBe(false);
+  });
+
+  function seedDerivedPreference(): Fact {
+    return withDb((db) => insertFact(db, { text: "Deploys happen on Fridays", kind: "preference", scope: "global", source_type: "derived", status: "active", captured_at: SEEDED_AT, confidence: 0.6 }));
+  }
+
+  it("releaseLapsedHoldsIn leaves a derived preference held after its hold lapses", () => {
+    const held: Fact = { ...seedDerivedPreference(), status: "contested", held_by: "holder-that-is-gone" };
+    const [released] = releaseLapsedHoldsIn([held], () => true);
+    expect(released?.status).toBe("pending");
+  });
+
+  it("applyContradictionUpdates does not lift a derived preference to active", () => {
+    const seeded = seedDerivedPreference();
+    const [lifted] = applyContradictionUpdates([seeded], [{ factId: seeded.id, nextStatus: "active", previousStatus: seeded.status, reason: "ruling 147 row" }]);
+    expect(lifted?.status).toBe("pending");
+  });
+
+  it("reinstatementStatus keeps a derived preference pending when it is reinstated to active", () => {
+    const seeded = seedDerivedPreference();
+    expect(withDb((db) => reinstatementStatus(db, seeded.id, "active"))).toBe("pending");
   });
 });
 

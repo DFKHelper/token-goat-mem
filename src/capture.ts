@@ -7,7 +7,7 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot, parseValidUntilDeadline } from "./anchors.js";
 import { parseStrictIsoTimestamp } from "./timeUtils.js";
 import { insertAuditLog, listAuditLogForFact, STAMPED_REF_DETAIL_MARKER, SUPERSEDED_AS_DUPLICATE_PREFIX } from "./db.js";
-import { injectionHoldFor, INJECTION_HOLD_EVENT } from "./injectionScreen.js";
+import { injectionHoldFor, INJECTION_HOLD_EVENT, pointerForScreen } from "./injectionScreen.js";
 import { applyNarrowingForCapture } from "./narrowing.js";
 import { resolveProjectIdentity } from "./projectIdentity.js";
 import { isBoundToRoot } from "./projectIdentity.js";
@@ -1411,7 +1411,7 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       // Restating writes why, anchor or source ref onto a live row: an injection-shaped result holds an active or pinned row pending, with the audit row a held capture writes, and nothing else is written.
       const restatedHold =
         injectionHoldFor({ ...existing, why: restated.updates.why ?? existing.why, anchor: restated.updates.anchor ?? existing.anchor }) ??
-        injectionHoldFor({ text: "", kind: existing.kind, source_type: existing.source_type, anchor: restated.updates.sourceRef ?? "" });
+        injectionHoldFor({ text: "", kind: existing.kind, source_type: existing.source_type, anchor: pointerForScreen(restated.updates.sourceRef) ?? "" });
       if (restatedHold !== null && (existing.status === "active" || existing.status === "pinned")) {
         const held = setFactStatus(db, existing.id, "pending");
         if (held === undefined) {
@@ -1424,7 +1424,7 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refreshed === undefined) {
         throw new CaptureValidationError(`fact ${existing.id} vanished while being reaffirmed`);
       }
-      const refreshedFields = ["captured_at and confidence refreshed", ...restated.changed];
+      const refreshedFields = [`captured_at and confidence refreshed at epoch ${refreshed.epoch}`, ...restated.changed];
       insertAuditLog(db, {
         event: "capture_reaffirmed",
         factId: refreshed.id,
@@ -1448,7 +1448,7 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       // Promoting the pending row would make its restated why, anchor or source ref active: an injection-shaped result leaves it waiting in `mem review`, with nothing written.
       if (
         injectionHoldFor({ ...primary, why: restated.updates.why ?? primary.why, anchor: restated.updates.anchor ?? primary.anchor }) !== null ||
-        injectionHoldFor({ text: "", kind: primary.kind, source_type: primary.source_type, anchor: restated.updates.sourceRef ?? "" }) !== null
+        injectionHoldFor({ text: "", kind: primary.kind, source_type: primary.source_type, anchor: pointerForScreen(restated.updates.sourceRef) ?? "" }) !== null
       ) {
         return { fact: primary, heldForReview: true };
       }
@@ -1474,7 +1474,7 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
             "sentence, superseded when the primary was promoted via explicit restatement.",
         });
       }
-      const refreshedFields = ["captured_at and confidence refreshed", "promoted from pending to active", ...(primary.source_type === "user" ? [] : [`source_type ${primary.source_type} -> user`]), ...restated.changed];
+      const refreshedFields = [`captured_at and confidence refreshed at epoch ${refreshed.epoch}`, "promoted from pending to active", ...(primary.source_type === "user" ? [] : [`source_type ${primary.source_type} -> user`]), ...restated.changed];
       if (duplicates.length > 0) {
         refreshedFields.push(`${duplicates.length} duplicate pending suggestion${duplicates.length === 1 ? "" : "s"} superseded`);
       }

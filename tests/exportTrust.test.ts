@@ -115,6 +115,12 @@ describe("restore keeps only approvals this install tagged", () => {
     expect(fact?.status).toBe("active");
   });
 
+  it("holds the same derived preference when its approval tag is forged", () => {
+    writeRows([{ ...taggedRow({ source_type: "derived", status: "active" }, "review"), trust_tag: "0".repeat(64) }]);
+    importFromJson(db, { path: file, root: base });
+    expect(getFactById(db, ID_A)?.status).toBe("pending");
+  });
+
   it("honours the file's labels under the trust option, tag or none", () => {
     writeRows([row({})]);
     importFromJson(db, { path: file, root: base, trust: true });
