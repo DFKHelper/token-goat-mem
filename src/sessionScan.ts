@@ -215,18 +215,28 @@ function extractTimestampFromEntry(entry: unknown): string | undefined {
   }
 }
 
-/** Bytes of a transcript's head hashed to recognise the same file on a later read: a transcript rewritten or replaced no longer has that prefix, so a stored offset into it means nothing. */
+/** Bytes of a transcript's head hashed to recognise the same file on a later read. */
 const HEAD_FINGERPRINT_BYTES = 4096;
+
+/** Bytes just before a cursor's offset hashed: a file truncated and regrown past it is not resumed. */
+const TAIL_FINGERPRINT_BYTES = 4096;
 
 /** Bytes requested per `readSync` while a transcript is streamed. */
 const READ_CHUNK_BYTES = 1024 * 1024;
 
-/** Where a previous read of one transcript stopped. `offset` is the byte just past the last line consumed, `userTurns` the number of user turns before it, and `head` the hash of the first `headLength` bytes the file held when that read ran. */
+const LINE_FEED = 0x0a;
+
+/** Longest line parsed. A longer line is skipped as it streams, so it is never held whole in memory. */
+export const MAX_LINE_BYTES = 64 * 1024 * 1024;
+
+/** Where a previous read of one transcript stopped: `offset` is the byte just past its last consumed line. */
 export interface TranscriptCursor {
   readonly offset: number;
   readonly userTurns: number;
   readonly head: string;
   readonly headLength: number;
+  readonly tail: string;
+  readonly tailLength: number;
 }
 
 /** One user turn in the window a read returns. `turnIndex` is its position in the whole transcript, so the same turn carries the same provenance pointer on every run. */
@@ -245,35 +255,69 @@ export interface TranscriptRead {
   readonly bytesRead: number;
 }
 
-function fingerprintHead(fd: number, length: number): string {
-  const head = Buffer.alloc(length);
-  const read = readSync(fd, head, 0, length, 0);
-  return createHash("sha256").update(head.subarray(0, read)).digest("hex");
+/** Hashes `length` bytes from `position`; a short read throws, so a file that shrank is never trusted. */
+function fingerprintRange(fd: number, position: number, length: number): string {
+  const bytes = Buffer.alloc(length);
+  if (readSync(fd, bytes, 0, length, position) !== length) {
+    throw new Error("short read while fingerprinting a transcript");
+  }
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Parses one JSONL line, returning `undefined` for a blank or malformed one. */
+/** Parses one JSONL line, returning `undefined` for a blank, malformed or unreadable one. */
 function parseLine(line: Buffer): unknown {
-  const text = line.toString("utf8").trim();
-  if (text.length === 0) {
-    return undefined;
-  }
   try {
-    return JSON.parse(text);
+    const text = line.toString("utf8").trim();
+    return text.length === 0 ? undefined : JSON.parse(text);
   } catch {
     return undefined;
   }
 }
 
-/** Reads the user turns of `transcriptPath` that a previous read carrying `cursor` did not reach. The file is streamed in chunks, so the work and memory follow the bytes read rather than one string the size of the file (a single `readFileSync(path, "utf8")` of a file over the engine's string limit throws, and a fail-open caller then sees no candidates at all). A cursor whose head fingerprint no longer matches, or whose offset lies past the end, is ignored and the file is read from the start. A last line with no newline is consumed only once it parses, so a transcript still being appended to is never half-read. Throws when the file cannot be opened; the caller decides how that fails. */
-export function readTranscriptFrom(transcriptPath: string, cursor: TranscriptCursor | undefined): TranscriptRead {
+/** Whether a cursor holds usable values: non-negative integers, a tail no longer than its offset. */
+function isUsableCursor(cursor: TranscriptCursor): boolean {
+  const counts = [cursor.offset, cursor.userTurns, cursor.headLength, cursor.tailLength];
+  return (
+    counts.every((count) => Number.isSafeInteger(count) && count >= 0) &&
+    cursor.tailLength <= cursor.offset &&
+    typeof cursor.head === "string" &&
+    typeof cursor.tail === "string"
+  );
+}
+
+/** The cursor if the file still holds the bytes it held at that read, else `undefined`. */
+function resumableCursor(
+  fd: number,
+  size: number,
+  cursor: TranscriptCursor | undefined,
+): TranscriptCursor | undefined {
+  if (cursor === undefined || !isUsableCursor(cursor) || cursor.offset > size || cursor.headLength > size) {
+    return undefined;
+  }
+  try {
+    const headMatches = fingerprintRange(fd, 0, cursor.headLength) === cursor.head;
+    const tailStart = cursor.offset - cursor.tailLength;
+    const tailMatches = fingerprintRange(fd, tailStart, cursor.tailLength) === cursor.tail;
+    return headMatches && tailMatches ? cursor : undefined;
+  } catch {
+    // A check that cannot read proves nothing, so the file is read from the start rather than skipped.
+    return undefined;
+  }
+}
+
+/** Reads user turns past `cursor` in chunks; a stale cursor restarts from byte 0. Throws if unopenable. */
+export function readTranscriptFrom(
+  transcriptPath: string,
+  cursor: TranscriptCursor | undefined,
+): TranscriptRead {
   const fd = openSync(transcriptPath, "r");
   try {
     const size = fstatSync(fd).size;
-    const resumable = cursor !== undefined && size >= cursor.headLength && cursor.offset <= size && fingerprintHead(fd, cursor.headLength) === cursor.head;
-    let userTurns = resumable ? cursor.userTurns : 0;
-    const start = resumable ? cursor.offset : 0;
+    const resume = resumableCursor(fd, size, cursor);
+    let userTurns = resume?.userTurns ?? 0;
+    let consumed = resume?.offset ?? 0;
     const headLength = Math.min(HEAD_FINGERPRINT_BYTES, size);
-    const head = fingerprintHead(fd, headLength);
+    const head = fingerprintRange(fd, 0, headLength);
 
     const window: TranscriptWindowTurn[] = [];
     const consumeEntry = (entry: unknown): void => {
@@ -288,11 +332,12 @@ export function readTranscriptFrom(transcriptPath: string, cursor: TranscriptCur
       }
     };
 
+    // Chunks of a line are held until its newline arrives: each byte is searched once, each line joined once.
     const chunk = Buffer.alloc(READ_CHUNK_BYTES);
-    let pending = Buffer.alloc(0);
+    let parts: Buffer[] = [];
+    let lineLength = 0;
     let bytesRead = 0;
-    let readAt = start;
-    let consumed = start;
+    let readAt = consumed;
     while (readAt < size) {
       const read = readSync(fd, chunk, 0, Math.min(READ_CHUNK_BYTES, size - readAt), readAt);
       if (read === 0) {
@@ -300,29 +345,44 @@ export function readTranscriptFrom(transcriptPath: string, cursor: TranscriptCur
       }
       bytesRead += read;
       readAt += read;
-      pending = Buffer.concat([pending, chunk.subarray(0, read)]);
-      let lineStart = 0;
-      let newline = pending.indexOf(0x0a, lineStart);
+      const data = chunk.subarray(0, read);
+      let from = 0;
+      let newline = data.indexOf(LINE_FEED, from);
       while (newline !== -1) {
-        const entry = parseLine(pending.subarray(lineStart, newline));
-        if (entry !== undefined) {
-          consumeEntry(entry);
+        lineLength += newline - from;
+        // A line over the cap was discarded as it streamed, so it is consumed here without being parsed.
+        if (lineLength <= MAX_LINE_BYTES) {
+          const piece = data.subarray(from, newline);
+          const entry = parseLine(parts.length === 0 ? piece : Buffer.concat([...parts, piece]));
+          if (entry !== undefined) {
+            consumeEntry(entry);
+          }
         }
-        consumed += newline - lineStart + 1;
-        lineStart = newline + 1;
-        newline = pending.indexOf(0x0a, lineStart);
+        consumed += lineLength + 1;
+        parts = [];
+        lineLength = 0;
+        from = newline + 1;
+        newline = data.indexOf(LINE_FEED, from);
       }
-      // Copy the unconsumed remainder so the chunk it came from is not retained.
-      pending = Buffer.from(pending.subarray(lineStart));
+      // The unterminated rest is copied, because the chunk buffer is reused by the next read.
+      lineLength += data.length - from;
+      if (lineLength > MAX_LINE_BYTES) {
+        parts = [];
+      } else if (from < data.length) {
+        parts.push(Buffer.from(data.subarray(from)));
+      }
     }
-    if (pending.length > 0) {
-      const entry = parseLine(pending);
+    // An unterminated last line is consumed once it parses: a file still being written is not half-read.
+    if (lineLength > 0 && lineLength <= MAX_LINE_BYTES) {
+      const entry = parseLine(Buffer.concat(parts));
       if (entry !== undefined) {
         consumeEntry(entry);
-        consumed += pending.length;
+        consumed += lineLength;
       }
     }
-    return { window, next: { offset: consumed, userTurns, head, headLength }, bytesRead };
+    const tailLength = Math.min(TAIL_FINGERPRINT_BYTES, consumed);
+    const tail = fingerprintRange(fd, consumed - tailLength, tailLength);
+    return { window, next: { offset: consumed, userTurns, head, headLength, tail, tailLength }, bytesRead };
   } finally {
     closeSync(fd);
   }

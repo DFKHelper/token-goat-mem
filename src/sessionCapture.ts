@@ -23,7 +23,7 @@ export interface FileTranscriptOptions {
   readonly scope: Exclude<FactScope, "path">;
   /** The host the caller named (`--host`); omitted means detect from the environment. Validated by `resolveCaptureContext`. */
   readonly capturedHost?: string;
-  /** Read only the bytes appended since this transcript's last incremental read, and store where this read stopped. The Stop hook sets it: a long session's transcript grows for hours while each Stop has only the last turn to file. Omitted (manual and scan paths) means read the whole file and store nothing. */
+  /** Read only the bytes appended since the last read, and store the stop point. Stop and PreCompact set it. */
   readonly incremental?: boolean;
 }
 
@@ -89,24 +89,27 @@ function transcriptCursorKey(transcriptPath: string): string {
 
 /** The cursor a previous incremental read stored, or `undefined` when there is none or it does not parse. An unusable cursor costs one full read, never a wrong one. */
 function readTranscriptCursor(db: Database.Database, key: string): TranscriptCursor | undefined {
-  const row = db.prepare<[string], { value: string }>("SELECT value FROM meta WHERE key = ?").get(key);
-  if (row === undefined) {
-    return undefined;
-  }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(row.value);
+    const row = db.prepare<[string], { value: string }>("SELECT value FROM meta WHERE key = ?").get(key);
+    if (row === undefined) {
+      return undefined;
+    }
+    const parsed: unknown = JSON.parse(row.value);
+    if (typeof parsed !== "object" || parsed === null) {
+      return undefined;
+    }
+    const stored = parsed as Partial<Record<keyof TranscriptCursor, unknown>>;
+    const { offset, userTurns, head, headLength, tail, tailLength } = stored;
+    if (typeof offset === "number" && typeof userTurns === "number" && typeof headLength === "number") {
+      if (typeof head === "string" && typeof tail === "string" && typeof tailLength === "number") {
+        return { offset, userTurns, head, headLength, tail, tailLength };
+      }
+    }
+    return undefined;
   } catch {
+    // An unreadable cursor store costs one full read, never a skipped range of the transcript.
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return undefined;
-  }
-  const stored = parsed as Partial<Record<keyof TranscriptCursor, unknown>>;
-  if (typeof stored.offset === "number" && typeof stored.userTurns === "number" && typeof stored.head === "string" && typeof stored.headLength === "number") {
-    return { offset: stored.offset, userTurns: stored.userTurns, head: stored.head, headLength: stored.headLength };
-  }
-  return undefined;
 }
 
 function writeTranscriptCursor(db: Database.Database, key: string, cursor: TranscriptCursor): void {

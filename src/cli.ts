@@ -2412,7 +2412,18 @@ export function buildProgram(): Command {
           throw new UsageError("scan-session cannot bind facts to a file: use `mem remember --scope path --path <file>` instead");
         }
         const root = resolveRoot(options.root);
-        const stored = await withDb((db) => fileTranscriptSuggestions(db, { transcriptPath, root, scope, ...(options.host !== undefined ? { capturedHost: options.host } : {}) }));
+        // The hook path reads incrementally like the Stop hook; a manual scan of a named file reads it whole.
+        const incremental = options.hookStdin === true;
+        const capturedHost = options.host;
+        const stored = await withDb((db) =>
+          fileTranscriptSuggestions(db, {
+            transcriptPath,
+            root,
+            scope,
+            incremental,
+            ...(capturedHost !== undefined ? { capturedHost } : {}),
+          })
+        );
         if (options.quiet === true) {
           return;
         }
