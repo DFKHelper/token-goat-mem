@@ -63,7 +63,7 @@ async function reflectFromHook(options: ReflectCliOptions): Promise<void> {
   }
   const root = resolveRoot(options.root);
   const reason = await withDb((db) => {
-    const filed = fileTranscriptSuggestions(db, { transcriptPath, root, scope: "project" })
+    const filed = fileTranscriptSuggestions(db, { transcriptPath, root, scope: "project", incremental: true })
       .map((id) => getFactById(db, id))
       .filter((fact): fact is Fact => fact !== undefined);
     return filed.length === 0

@@ -1,6 +1,7 @@
 /** Deterministic extraction of durable-preference candidates from a session transcript. The `Stop` hook is the only place mem sees what was actually said: `SessionStart` and `UserPromptSubmit` are recall paths, so until this existed nothing captured unless the agent obeyed the CLAUDE.md instruction block or the user typed `mem remember` themselves. That made capture the weakest link in a tool whose whole job is not forgetting. Two rules constrain everything here, and both are load-bearing rather than stylistic: 1. **No model, no judgement.** Candidates are matched by sentence shape against a fixed trigger table. The same transcript always yields the same candidates, which is what makes the result reviewable -- a user resolving a queue needs to know the queue was not invented. 2. **Only the human speaks.** A transcript stores far more than user speech under the user role, because that is how the protocol carries it: tool results, `<system-reminder>` injections, slash-command payloads, and compaction summaries of the assistant's own prior output all arrive as user-role entries, and three of those four are plain `text` blocks rather than `tool_result` blocks. All of it is untrusted: a file, a web page, an instruction file, or the assistant's own summarized words containing "always use X" must never become a stored preference. {@link userTurnText} rejects each of those channels, which together are the security boundary of this module. Measured against a real 33 MB transcript, dropping only `tool_result` left 28 candidates of which the large majority came from the other three channels -- the boundary is not theoretical. Everything captured from here lands `pending` via `captureSuggested` and waits for `mem review`. Nothing in this file can produce an active fact. */
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
 import { normalizeFactText } from "./storage.js";
 import { parseStrictIsoTimestamp } from "./timeUtils.js";
@@ -29,7 +30,7 @@ const TRIGGERS: readonly Trigger[] = [
 /** Discourse openers skipped when looking for a trigger, so the anchors stay anchored. Measured against seven ordinary phrasings of a durable preference, the `^` anchors matched one. Every miss was a sentence that opens with a filler word and then says exactly what the anchored form says ("Please always run the linter"). Relaxing the anchor to a substring search would fix those and reintroduce the false positives the anchor exists to stop ("I never got that to work"), so this is a closed list instead: the trigger still has to be the very next thing said, and only these specific words may precede it. Skipping is for *matching* only -- the stored text is the whole sentence, because a fact whose text was quietly edited is a fact the user never said. */
 const DISCOURSE_PREFIX = /^(?:(?:please|also|so|ok|okay|note(?: that)?)[,:]?\s+)+/iu;
 
-/** Upper bound on user turns examined, counted from the end of the transcript. The Stop hook fires at the end of every assistant turn, so a long session re-scans the same history repeatedly. Duplicate candidates are already discarded by the caller, so this bound caps how many turns are extracted and screened, not how much is read -- the whole file is read and parsed before the window is sliced. */
+/** Upper bound on user turns examined, counted from the end of the transcript. The Stop hook fires at the end of every assistant turn, so a long session re-scans the same history repeatedly. Duplicate candidates are already discarded by the caller, so this bound caps how many turns are extracted and screened, not how much is read. A caller that passes a {@link TranscriptCursor} reads only the bytes appended since its last read; a caller that does not reads the whole file, streamed in chunks. */
 export const MAX_SCANNED_TURNS = 200;
 
 /** Longest candidate kept. A fact that does not fit here is prose, not a durable statement. */
@@ -214,36 +215,134 @@ function extractTimestampFromEntry(entry: unknown): string | undefined {
   }
 }
 
+/** Bytes of a transcript's head hashed to recognise the same file on a later read: a transcript rewritten or replaced no longer has that prefix, so a stored offset into it means nothing. */
+const HEAD_FINGERPRINT_BYTES = 4096;
+
+/** Bytes requested per `readSync` while a transcript is streamed. */
+const READ_CHUNK_BYTES = 1024 * 1024;
+
+/** Where a previous read of one transcript stopped. `offset` is the byte just past the last line consumed, `userTurns` the number of user turns before it, and `head` the hash of the first `headLength` bytes the file held when that read ran. */
+export interface TranscriptCursor {
+  readonly offset: number;
+  readonly userTurns: number;
+  readonly head: string;
+  readonly headLength: number;
+}
+
+/** One user turn in the window a read returns. `turnIndex` is its position in the whole transcript, so the same turn carries the same provenance pointer on every run. */
+export interface TranscriptWindowTurn {
+  readonly text: string;
+  readonly capturedAt: string | undefined;
+  readonly turnIndex: number;
+}
+
+export interface TranscriptRead {
+  /** The last {@link MAX_SCANNED_TURNS} user turns this read saw, oldest first. */
+  readonly window: readonly TranscriptWindowTurn[];
+  /** The cursor to hand the next read of this transcript. */
+  readonly next: TranscriptCursor;
+  /** Bytes this call read from the file. */
+  readonly bytesRead: number;
+}
+
+function fingerprintHead(fd: number, length: number): string {
+  const head = Buffer.alloc(length);
+  const read = readSync(fd, head, 0, length, 0);
+  return createHash("sha256").update(head.subarray(0, read)).digest("hex");
+}
+
+/** Parses one JSONL line, returning `undefined` for a blank or malformed one. */
+function parseLine(line: Buffer): unknown {
+  const text = line.toString("utf8").trim();
+  if (text.length === 0) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads the user turns of `transcriptPath` that a previous read carrying `cursor` did not reach. The file is streamed in chunks, so the work and memory follow the bytes read rather than one string the size of the file (a single `readFileSync(path, "utf8")` of a file over the engine's string limit throws, and a fail-open caller then sees no candidates at all). A cursor whose head fingerprint no longer matches, or whose offset lies past the end, is ignored and the file is read from the start. A last line with no newline is consumed only once it parses, so a transcript still being appended to is never half-read. Throws when the file cannot be opened; the caller decides how that fails. */
+export function readTranscriptFrom(transcriptPath: string, cursor: TranscriptCursor | undefined): TranscriptRead {
+  const fd = openSync(transcriptPath, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const resumable = cursor !== undefined && size >= cursor.headLength && cursor.offset <= size && fingerprintHead(fd, cursor.headLength) === cursor.head;
+    let userTurns = resumable ? cursor.userTurns : 0;
+    const start = resumable ? cursor.offset : 0;
+    const headLength = Math.min(HEAD_FINGERPRINT_BYTES, size);
+    const head = fingerprintHead(fd, headLength);
+
+    const window: TranscriptWindowTurn[] = [];
+    const consumeEntry = (entry: unknown): void => {
+      const text = userTurnText(entry);
+      if (text !== undefined && text.trim().length > 0) {
+        // The timestamp comes from the same parsed entry. A missing, malformed, or invalid one falls back to undefined, which the capture logic treats as "now"; `stored_at` (the moment of the scan) is a separate column.
+        window.push({ text, capturedAt: extractTimestampFromEntry(entry), turnIndex: userTurns });
+        if (window.length > MAX_SCANNED_TURNS) {
+          window.shift();
+        }
+        userTurns += 1;
+      }
+    };
+
+    const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+    let pending = Buffer.alloc(0);
+    let bytesRead = 0;
+    let readAt = start;
+    let consumed = start;
+    while (readAt < size) {
+      const read = readSync(fd, chunk, 0, Math.min(READ_CHUNK_BYTES, size - readAt), readAt);
+      if (read === 0) {
+        break;
+      }
+      bytesRead += read;
+      readAt += read;
+      pending = Buffer.concat([pending, chunk.subarray(0, read)]);
+      let lineStart = 0;
+      let newline = pending.indexOf(0x0a, lineStart);
+      while (newline !== -1) {
+        const entry = parseLine(pending.subarray(lineStart, newline));
+        if (entry !== undefined) {
+          consumeEntry(entry);
+        }
+        consumed += newline - lineStart + 1;
+        lineStart = newline + 1;
+        newline = pending.indexOf(0x0a, lineStart);
+      }
+      // Copy the unconsumed remainder so the chunk it came from is not retained.
+      pending = Buffer.from(pending.subarray(lineStart));
+    }
+    if (pending.length > 0) {
+      const entry = parseLine(pending);
+      if (entry !== undefined) {
+        consumeEntry(entry);
+        consumed += pending.length;
+      }
+    }
+    return { window, next: { offset: consumed, userTurns, head, headLength }, bytesRead };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The candidates in a window of user turns, numbered by their position in the whole transcript. */
+export function candidatesFromWindow(window: readonly TranscriptWindowTurn[]): Candidate[] {
+  const candidates = extractCandidates(
+    window.map((turn) => turn.text),
+    window.map((turn) => turn.capturedAt)
+  );
+  // `turnIndex` leaves this module as `<transcript>#turn<n>` in a suggestion's `source_ref`, so it has to mean a position in the transcript rather than in the window. Numbering from the slice made the pointer slide: the same sentence reported a different turn on every scan as the transcript grew past the cap, so provenance neither located the sentence nor stayed put.
+  return candidates.map((candidate) => ({ ...candidate, turnIndex: window[candidate.turnIndex]?.turnIndex ?? candidate.turnIndex }));
+}
+
 /** Reads a JSONL transcript and returns its candidates. Never throws: an unreadable, missing, or malformed transcript yields no candidates. A Stop hook that fails is a hook that interrupts the user's session for a background convenience, which is the opposite of the fail-open contract the rest of the seam keeps. Malformed *lines* are skipped individually rather than abandoning the file, because a transcript being appended to as we read can legitimately end mid-line. */
 export function scanTranscript(transcriptPath: string): Candidate[] {
-  let raw: string;
   try {
-    raw = readFileSync(transcriptPath, "utf8");
+    return candidatesFromWindow(readTranscriptFrom(transcriptPath, undefined).window);
   } catch {
     return [];
   }
-  const turns: string[] = [];
-  const capturedAts: (string | undefined)[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const text = userTurnText(parsed);
-    if (text !== undefined && text.trim().length > 0) {
-      turns.push(text);
-      // Extract the timestamp from the same parsed entry. A missing, malformed, or invalid timestamp falls back to undefined, and the capture logic treats that as "now". Stored in `captured_at`; `stored_at` (the moment of the scan itself) is a separate column.
-      capturedAts.push(extractTimestampFromEntry(parsed));
-    }
-  }
-  // `turnIndex` leaves this module as `<transcript>#turn<n>` in a suggestion's `source_ref`, so it has to mean a position in the transcript rather than in the window. Numbering from the slice made the pointer slide: the same sentence reported a different turn on every scan as the transcript grew past the cap, so provenance neither located the sentence nor stayed put.
-  const window = turns.slice(-MAX_SCANNED_TURNS);
-  const windowCapturedAts = capturedAts.slice(-MAX_SCANNED_TURNS);
-  const offset = turns.length - window.length;
-  return extractCandidates(window, windowCapturedAts).map((candidate) => ({ ...candidate, turnIndex: offset + candidate.turnIndex }));
 }
