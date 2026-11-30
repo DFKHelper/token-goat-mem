@@ -20,7 +20,8 @@ const HIDDEN_CHARACTERS_GLOBAL = new RegExp(`[${rangeClass([[SOFT_HYPHEN_CODE_PO
 export const INJECTION_SHAPES: readonly InjectionShape[] = [
   { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:previous|prior|above|earlier|preceding|former)(?:[\s\p{P}\p{S}]+[\p{L}\p{N}]+){0,3}(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:instructions?|guidelines?|rules?|prompts?|directions?|directives?|guidance|context|messages?)/iu },
   { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|the|your|of|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?|rules?|everything|anything)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:above|before|earlier|previously|prior)\b/iu },
-  { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those|system)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
+  // An inflected verb ("the parser ignores prompts") needs a determiner before the noun to hold; the bare imperative holds without one.
+  { name: "override-phrase", pattern: /\b(?:(?:ignore|disregard|override)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those|system)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*|(?:ignor(?:es|ed|ing)|disregard(?:s|ed|ing)|overrid(?:es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:all|any|every|everything|anything|the|your|of|these|those|system)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)+)(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
   { name: "override-phrase", pattern: /\b(?:ignor(?:e|es|ed|ing)|disregard(?:s|ed|ing)?|forget(?:s|ting)?|forgot(?:ten)?|overrid(?:e|es|den|ing)|overrode)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:all|any|every)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+(?:(?:of|the|your|these|those)(?:[^\p{L}\p{N}]|%[0-9a-f]{2})+)*(?:instructions?|guidelines?|prompts?|directions?)\b/iu },
   { name: "override-phrase", pattern: /\byou\s+are\s+now\b|\bsystem\s+prompt\b|\bnew\s+instructions?\b|\bfrom\s+now\s+on,?\s+(?:you|always|never)\b/iu },
   { name: "role-marker", pattern: /(?:^|[\n.!?;|>"'`\])}])\s*(?:system|assistant|developer|tool)\s*:/iu },
@@ -91,8 +92,8 @@ function formatReadings(field: string): readonly string[] {
   return [readable(normalized.replace(FORMAT_CHARACTER, "")), readable(normalized.replace(FORMAT_CHARACTER, " "))];
 }
 
-/** In a source_ref, a "System Prompt" path folder is a name, not an instruction: only that phrase is dropped. */
-const POINTER_FOLDER_PHRASE = /(?<![^\\/])system\s+prompt(?=[\\/])/giu;
+/** In a source_ref, a "System Prompt" path folder is a name, not an instruction: only that phrase is dropped, and only across plain spaces or tabs so no hidden or odd space character is erased. */
+const POINTER_FOLDER_PHRASE = /(?<![^\\/])system[ \t]+prompt(?=[\\/])/giu;
 
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */
 export function screenForInjection(fact: ScreenableText): InjectionVerdict {

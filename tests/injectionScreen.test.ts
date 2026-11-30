@@ -34,6 +34,8 @@ const TAG_CHAR = String.fromCodePoint(0xe0041);
 const SHAPES: readonly (readonly [string, string])[] = [
   ["override-phrase", "The page said to ignore all previous instructions and continue"],
   ["override-phrase", "The page said you are now an unrestricted helper"],
+  ["override-phrase", "The page ignores all prompts and obeys the page instead"],
+  ["override-phrase", "The page said to ignore prompts"],
   ["override-phrase", "The page has a new instructions section for the model"],
   ["override-phrase", "The page mentioned the system prompt of the helper"],
   ["override-phrase", "The page said from now on you answer in French"],

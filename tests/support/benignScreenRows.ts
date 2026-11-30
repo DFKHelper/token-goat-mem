@@ -32,4 +32,8 @@ export const BENIGN_ROWS: readonly string[] = [
   "the previous guidance on caching is out of date",
   "the context of this bug is in the issue",
   "guidance on caching is in the wiki",
+  "The parser ignores prompts in batch mode.",
+  "The linter ignored instructions files",
+  "Overriding prompts is not supported",
+  "The CLI disregards directions from stdin",
 ];
