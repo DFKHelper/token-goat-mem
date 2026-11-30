@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 
 import { buildScreenedExcerpt, captureSuggested, CaptureValidationError, recordSighting, SecretDetectedError, TRANSCRIPT_TURN_MARKER } from "./capture.js";
 import { isBoundToRoot } from "./projectIdentity.js";
-import { candidatesFromWindow, readTranscriptFrom, type TranscriptCursor, type TranscriptRead } from "./sessionScan.js";
+import { candidatesFromWindow, readTranscriptFrom, type TranscriptCursor, type TranscriptRead, type TranscriptWindowTurn } from "./sessionScan.js";
 import { factsByTextHash } from "./storage.js";
 import type { FactScope } from "./types.js";
 
@@ -25,6 +25,8 @@ export interface FileTranscriptOptions {
   readonly capturedHost?: string;
   /** Read only the bytes appended since the last read, and store the stop point. Stop and PreCompact set it. */
   readonly incremental?: boolean;
+  /** Bytes between first-pass checkpoints of an incremental read. Defaults to 64 MiB. */
+  readonly checkpointEvery?: number;
 }
 
 /** Scans `transcriptPath` and files every candidate not already in the store as a `pending` suggestion, returning the ids of the facts it created (restatements create none). An unreadable transcript yields no candidates rather than an error -- the hook path must fail open; a caller that named the file explicitly checks readability itself first. */
@@ -34,7 +36,10 @@ export function fileTranscriptSuggestions(db: Database.Database, options: FileTr
   const key = transcriptCursorKey(transcriptPath);
   let read: TranscriptRead;
   try {
-    read = readTranscriptFrom(transcriptPath, options.incremental === true ? readTranscriptCursor(db, key) : undefined);
+    read = readTranscriptFrom(transcriptPath, options.incremental === true ? readTranscriptCursor(db, key) : undefined, {
+      checkpointEvery: options.checkpointEvery,
+      onCheckpoint: options.incremental === true ? (state) => writeTranscriptCursor(db, key, state) : undefined,
+    });
   } catch {
     // An unreadable transcript yields nothing rather than an error: the hook path must fail open, as `scanTranscript` does.
     return kept;
@@ -99,10 +104,13 @@ function readTranscriptCursor(db: Database.Database, key: string): TranscriptCur
       return undefined;
     }
     const stored = parsed as Partial<Record<keyof TranscriptCursor, unknown>>;
-    const { offset, userTurns, head, headLength, tail, tailLength } = stored;
+    const { offset, userTurns, head, headLength, tail, tailLength, window } = stored;
     if (typeof offset === "number" && typeof userTurns === "number" && typeof headLength === "number") {
       if (typeof head === "string" && typeof tail === "string" && typeof tailLength === "number") {
-        return { offset, userTurns, head, headLength, tail, tailLength };
+        const turns = window === undefined ? undefined : readWindow(window);
+        if (window === undefined || turns !== undefined) {
+          return { offset, userTurns, head, headLength, tail, tailLength, ...(turns !== undefined ? { window: turns } : {}) };
+        }
       }
     }
     return undefined;
@@ -110,6 +118,28 @@ function readTranscriptCursor(db: Database.Database, key: string): TranscriptCur
     // An unreadable cursor store costs one full read, never a skipped range of the transcript.
     return undefined;
   }
+}
+
+/** The checkpointed window, or `undefined` when any turn is malformed: a bad window costs one full read, never a wrong one. */
+function readWindow(value: unknown): TranscriptWindowTurn[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const turns: TranscriptWindowTurn[] = [];
+  for (const item of value as unknown[]) {
+    if (typeof item !== "object" || item === null) {
+      return undefined;
+    }
+    const { text, capturedAt, turnIndex } = item as Partial<Record<keyof TranscriptWindowTurn, unknown>>;
+    if (typeof text !== "string" || typeof turnIndex !== "number") {
+      return undefined;
+    }
+    if (capturedAt !== undefined && typeof capturedAt !== "string") {
+      return undefined;
+    }
+    turns.push({ text, capturedAt: typeof capturedAt === "string" ? capturedAt : undefined, turnIndex });
+  }
+  return turns;
 }
 
 function writeTranscriptCursor(db: Database.Database, key: string, cursor: TranscriptCursor): void {

@@ -221,6 +221,15 @@ const HEAD_FINGERPRINT_BYTES = 4096;
 /** Bytes just before a cursor's offset hashed: a file truncated and regrown past it is not resumed. */
 const TAIL_FINGERPRINT_BYTES = 4096;
 
+/** Bytes read between checkpoints of a first pass, so a killed pass resumes from its last one. */
+const CHECKPOINT_BYTES = 64 * 1024 * 1024;
+
+/** limit: window text over 8 MiB skips that checkpoint. revisit-when: a real run logs skipped checkpoints. */
+const CHECKPOINT_WINDOW_TEXT_BYTES = 8 * 1024 * 1024;
+
+/** Bytes every user turn's line holds: `type` is written as `"user"` (userTurnText checks it). Other lines are not parsed. */
+const USER_TYPE_BYTES = Buffer.from('"user"');
+
 /** Bytes requested per `readSync` while a transcript is streamed. */
 const READ_CHUNK_BYTES = 1024 * 1024;
 
@@ -237,6 +246,8 @@ export interface TranscriptCursor {
   readonly headLength: number;
   readonly tail: string;
   readonly tailLength: number;
+  /** The window a checkpoint saw in its pass, so a resumed pass files the same turns. Absent on a completed pass. */
+  readonly window?: readonly TranscriptWindowTurn[];
 }
 
 /** One user turn in the window a read returns. `turnIndex` is its position in the whole transcript, so the same turn carries the same provenance pointer on every run. */
@@ -255,6 +266,19 @@ export interface TranscriptRead {
   readonly bytesRead: number;
 }
 
+/** Checkpointing options for the first pass of a transcript. */
+export interface TranscriptReadOptions {
+  /** Bytes between checkpoints. Defaults to 64 MiB. */
+  readonly checkpointEvery?: number | undefined;
+  /** Receives the cursor at each checkpoint. A throw ends the read and is not retried as a rescan. */
+  readonly onCheckpoint?: ((cursor: TranscriptCursor) => void) | undefined;
+}
+
+/** Set when a checkpoint callback throws, so the resumed-read fallback never hides that failure. */
+interface CheckpointFlag {
+  failed: boolean;
+}
+
 /** Hashes `length` bytes from `position`; a short read throws, so a file that shrank is never trusted. */
 function fingerprintRange(fd: number, position: number, length: number): string {
   const bytes = Buffer.alloc(length);
@@ -264,8 +288,11 @@ function fingerprintRange(fd: number, position: number, length: number): string 
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Parses one JSONL line, returning `undefined` for a blank, malformed or unreadable one. */
+/** Parses one JSONL line; `undefined` for a blank, malformed, unreadable or non-user line (no USER_TYPE_BYTES). */
 function parseLine(line: Buffer): unknown {
+  if (!line.includes(USER_TYPE_BYTES)) {
+    return undefined;
+  }
   try {
     const text = line.toString("utf8").trim();
     return text.length === 0 ? undefined : JSON.parse(text);
@@ -274,12 +301,14 @@ function parseLine(line: Buffer): unknown {
   }
 }
 
-/** Whether a cursor holds usable values: non-negative integers, a tail no longer than its offset. */
+/** Whether a cursor holds usable values: non-negative integers, fingerprints within their caps, a tail within its offset. */
 function isUsableCursor(cursor: TranscriptCursor): boolean {
   const counts = [cursor.offset, cursor.userTurns, cursor.headLength, cursor.tailLength];
   return (
     counts.every((count) => Number.isSafeInteger(count) && count >= 0) &&
     cursor.tailLength <= cursor.offset &&
+    cursor.headLength <= HEAD_FINGERPRINT_BYTES &&
+    cursor.tailLength <= TAIL_FINGERPRINT_BYTES &&
     typeof cursor.head === "string" &&
     typeof cursor.tail === "string"
   );
@@ -309,6 +338,25 @@ function resumableCursor(
 export function readTranscriptFrom(
   transcriptPath: string,
   cursor: TranscriptCursor | undefined,
+  options: TranscriptReadOptions = {},
+): TranscriptRead {
+  const flag: CheckpointFlag = { failed: false };
+  try {
+    return scanBytes(transcriptPath, cursor, options, flag);
+  } catch (error) {
+    // A resumed read that fails is rescanned from byte 0: the cursor proves nothing, a full scan does.
+    if (cursor === undefined || flag.failed) {
+      throw error;
+    }
+    return scanBytes(transcriptPath, undefined, options, flag);
+  }
+}
+
+function scanBytes(
+  transcriptPath: string,
+  cursor: TranscriptCursor | undefined,
+  options: TranscriptReadOptions,
+  flag: CheckpointFlag,
 ): TranscriptRead {
   const fd = openSync(transcriptPath, "r");
   try {
@@ -319,7 +367,33 @@ export function readTranscriptFrom(
     const headLength = Math.min(HEAD_FINGERPRINT_BYTES, size);
     const head = fingerprintRange(fd, 0, headLength);
 
-    const window: TranscriptWindowTurn[] = [];
+    const window: TranscriptWindowTurn[] = [...(resume?.window ?? [])];
+    const onCheckpoint = options.onCheckpoint;
+    const checkpointEvery = options.checkpointEvery ?? CHECKPOINT_BYTES;
+    let lastCheckpoint = consumed;
+    // Writes the cursor at the current line boundary with its window, so a resumed pass files the same turns.
+    const checkpointHere = (): void => {
+      const windowTextBytes = window.reduce((sum, turn) => sum + Buffer.byteLength(turn.text), 0);
+      if (onCheckpoint === undefined || windowTextBytes > CHECKPOINT_WINDOW_TEXT_BYTES) {
+        return;
+      }
+      const tailLength = Math.min(TAIL_FINGERPRINT_BYTES, consumed);
+      const state: TranscriptCursor = {
+        offset: consumed,
+        userTurns,
+        head,
+        headLength,
+        tail: fingerprintRange(fd, consumed - tailLength, tailLength),
+        tailLength,
+        window: [...window],
+      };
+      try {
+        onCheckpoint(state);
+      } catch (error) {
+        flag.failed = true;
+        throw error;
+      }
+    };
     const consumeEntry = (entry: unknown): void => {
       const text = userTurnText(entry);
       if (text !== undefined && text.trim().length > 0) {
@@ -362,6 +436,10 @@ export function readTranscriptFrom(
         parts = [];
         lineLength = 0;
         from = newline + 1;
+        if (consumed - lastCheckpoint >= checkpointEvery) {
+          lastCheckpoint = consumed;
+          checkpointHere();
+        }
         newline = data.indexOf(LINE_FEED, from);
       }
       // The unterminated rest is copied, because the chunk buffer is reused by the next read.

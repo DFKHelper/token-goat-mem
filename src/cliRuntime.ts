@@ -1,6 +1,6 @@
 /** The runtime every `mem` command action shares: the exit-code contract, the error-to-exit-code mapping, the `guard` wrapper, and the handful of helpers each command needs to reach the store. It lives apart from cli.ts so a command can be registered from its own module (timeline.ts, reflect.ts, ...) without importing cli.ts, which would make the dependency circular. cli.ts re-exports the public part (`EXIT_*`, `UsageError`) so its own importers are unaffected. The normative exit-code contract is documented in cli.ts's module doc comment. */
 
-import { readFileSync } from "node:fs";
+import { closeSync, openSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import type Database from "better-sqlite3";
 
@@ -88,7 +88,8 @@ export function resolveRoot(explicit: string | undefined): string {
 /** Throws a `UsageError` when a transcript the caller named with `--transcript` cannot be read. Only for an explicit path: there a missing file is a typo in *this* invocation, whereas a hook's envelope path is background convenience that must fail open (`scanTranscript` swallows the same error for it, deliberately). Checked up front so "nothing found" can never stand in for a scan that never ran. */
 export function assertTranscriptReadable(command: string, transcriptPath: string): void {
   try {
-    readFileSync(transcriptPath, "utf8");
+    // Open and close only: the check must not read the transcript, which can be far larger than memory.
+    closeSync(openSync(transcriptPath, "r"));
   } catch (error) {
     throw new UsageError(`${command}: cannot read transcript "${transcriptPath}" (${extractErrorMessage(error)})`);
   }

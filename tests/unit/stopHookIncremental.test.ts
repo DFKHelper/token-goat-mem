@@ -9,6 +9,8 @@ import { primeHookStdin } from "../../src/hook-envelope.js";
 import { fileTranscriptSuggestions } from "../../src/sessionCapture.js";
 import { openStorage } from "../../src/storage.js";
 
+// PROVENANCE HAND-DERIVED: JSON.stringify line shapes that userTurnText reads (src/sessionScan.ts:84-133).
+
 // Counts disk bytes read while `armed`: work done, not elapsed time. `failNextRead` fails the next read.
 const io = vi.hoisted(() => ({ armed: false, bytes: 0, failNextRead: false }));
 

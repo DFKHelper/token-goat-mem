@@ -76,6 +76,8 @@ describe("streamed transcript reads", () => {
     const read = readTranscriptFrom(transcript, undefined);
     expect(texts(read)).toEqual(["Never commit generated lock files by hand."]);
     expect(read.next.offset).toBe(statSync(transcript).size);
+    const next = readTranscriptFrom(transcript, read.next);
+    expect(next.bytesRead).toBe(0);
   });
 
   it.each([-1, 1.5, Number.NaN, "7"])("treats the cursor offset %s as no cursor", (offset) => {
@@ -90,6 +92,25 @@ describe("streamed transcript reads", () => {
     } as unknown as TranscriptCursor;
     const read = readTranscriptFrom(transcript, cursor);
     expect(read.window.map((turn) => turn.turnIndex)).toEqual([0, 1]);
+  });
+
+  it.each(["headLength", "tailLength"] as const)("treats a %s over the 4 KB fingerprint as no cursor", (field) => {
+    const original = headedLines().join("");
+    writeFileSync(transcript, original);
+    const first = readTranscriptFrom(transcript, undefined);
+    // A forged fingerprint over 4 KB that the file still matches: accepting it would resume with 0 bytes read.
+    const length = 5000;
+    const forged =
+      field === "headLength"
+        ? { headLength: length, head: createHash("sha256").update(original.slice(0, length)).digest("hex") }
+        : {
+            tailLength: length,
+            tail: createHash("sha256")
+              .update(original.slice(first.next.offset - length, first.next.offset))
+              .digest("hex"),
+          };
+    const read = readTranscriptFrom(transcript, { ...first.next, ...forged });
+    expect(read.bytesRead).toBe(original.length);
   });
 
   it("rescans from the start when a truncated file regrows past the stored offset", () => {
