@@ -3,6 +3,9 @@
 import { spawnSync } from "node:child_process";
 import { basename, extname } from "node:path";
 
+import { processIsAlive } from "./processAlive.js";
+import { killProcessTree } from "./processTree.js";
+
 /** What one probe launch produced, reduced to the fields a verdict needs: `errorCode` is set when the process never ran to an exit (`ETIMEDOUT`, `ENOENT`, ...), and `status` is null then. */
 export interface ProbeSpawnResult {
   readonly status: number | null;
@@ -13,6 +16,9 @@ export interface ProbeSpawnResult {
 
 /** How long beyond the probe budget the helper process itself may take to start and report, since its own start-up is not part of the budget (a loaded machine takes several seconds to start one node). */
 const PROBE_HELPER_GRACE_MS = 60_000;
+
+/** The helper's first stdout line: the pid of the shell command it started, written before anything else. */
+const PROBE_HELPER_CHILD_LINE = /^\{"childPid":(\d+)\}\n/u;
 
 /** The helper's argv slot holding the budget in milliseconds (`node -e <script> <budget> <command>`), so a test harness that lifts launch budgets can find it. */
 export const PROBE_HELPER_BUDGET_ARG_INDEX = 2;
@@ -33,6 +39,9 @@ const finish = (status, errorCode) => {
   process.stdout.write(JSON.stringify({ status, stdout, stderr, errorCode }), () => process.exit(0));
 };
 const child = spawn(command, { shell: true, stdio: ["pipe", "pipe", "pipe"] });
+if (child.pid !== undefined) {
+  require("node:fs").writeSync(1, JSON.stringify({ childPid: child.pid }) + "\\n");
+}
 child.stdout.setEncoding("utf8");
 child.stderr.setEncoding("utf8");
 child.stdout.on("data", (chunk) => { stdout += chunk; if (startOnOutput) { arm(); } });
@@ -96,13 +105,39 @@ export function spawnProbe(binPath: string, args: readonly string[], timeoutMs: 
   }
   const quoted = [binPath, ...args].map((token) => `"${token}"`).join(" ");
   const helper = spawnSync(process.execPath, ["-e", PROBE_HELPER_SCRIPT, String(timeoutMs), quoted, ...(options.budgetStartsOnOutput === true ? ["output"] : [])], { encoding: "utf8", timeout: timeoutMs + PROBE_HELPER_GRACE_MS });
-  return parseHelperResult(helper.stdout ?? "", helper.error === undefined ? undefined : String(Reflect.get(helper.error, "code") ?? "UNKNOWN"));
+  const helperErrorCode = helper.error === undefined ? undefined : String(Reflect.get(helper.error, "code") ?? "UNKNOWN");
+  killAbandonedChild(helper);
+  return parseHelperResult(helper.stdout ?? "", helperErrorCode);
 }
 
-/** Decodes the helper's one JSON line; a helper that produced none (it was killed, or failed to start) is an unanswered probe, never a verdict on the binary. */
+/** The helper's answer to spawnSync: `error` carries `ETIMEDOUT` when the backstop cut the helper off. */
+interface SpawnedHelper {
+  readonly error?: Error | undefined;
+  readonly stdout: string;
+}
+
+/** The pid the probe backstop must kill: the helper's childPid line, but only when the backstop fired. */
+export function abandonedChildPid(helper: SpawnedHelper): number | undefined {
+  if (helper.error === undefined || Reflect.get(helper.error, "code") !== "ETIMEDOUT") {
+    return undefined;
+  }
+  const pid = Number(PROBE_HELPER_CHILD_LINE.exec(helper.stdout)?.[1]);
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+}
+
+/** Kills the tree of the child whose pid the helper reported, when spawnSync's backstop cut the helper off. */
+function killAbandonedChild(helper: SpawnedHelper): void {
+  const pid = abandonedChildPid(helper);
+  // Liveness is enough: the pid is the shell the backstop kills, read microseconds after spawnSync returns.
+  if (pid !== undefined && processIsAlive(pid)) {
+    killProcessTree(pid);
+  }
+}
+
+/** Decodes the helper's JSON line past its childPid line; no JSON means an unanswered probe, not a verdict. */
 function parseHelperResult(raw: string, helperErrorCode: string | undefined): ProbeSpawnResult {
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw.replace(PROBE_HELPER_CHILD_LINE, ""));
     if (typeof parsed === "object" && parsed !== null) {
       const status: unknown = Reflect.get(parsed, "status");
       const stdout: unknown = Reflect.get(parsed, "stdout");

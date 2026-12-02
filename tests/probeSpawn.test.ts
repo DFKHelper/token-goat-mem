@@ -1,5 +1,6 @@
 /** The real-launch contract of `spawnProbe` (src/probeSpawn.ts), the one place src/ starts a probe of the `mem` binary: a child that answers at once is reported as it answered, and a child that never answers is killed with everything it started when the budget expires. Every case is one of those two kinds, so no clock decides a verdict: an answering child leaves a budget it never spends, and a child that blocks forever is always cut off, whatever the machine's speed. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +8,10 @@ import { join } from "node:path";
 // The direct-binary case reads the pid each launch was given, so it never waits for the child to report one.
 vi.mock("node:child_process", async (importOriginal) => (await import("./support/fakeProbe.js")).withLaunchLog(await importOriginal<typeof import("node:child_process")>()));
 
-import { spawnProbe } from "../src/probeSpawn.js";
+import { abandonedChildPid, spawnProbe } from "../src/probeSpawn.js";
+import { killProcessTree } from "../src/processTree.js";
 import { launchedPids, resetProbe } from "./support/fakeProbe.js";
-import { isProcessRunning, killTree } from "./support/processes.js";
+import { isProcessRunning, killTree, pidExists } from "./support/processes.js";
 
 const isWindows = process.platform === "win32";
 /** The budget of a child that answers at once: it only bounds a hung launch and a child that answers never spends it. */
@@ -101,12 +103,74 @@ describe("spawnProbe against a child that never answers", () => {
       expect(result.errorCode, "the shim's child must be running, not finished, when the budget expires").toBe("ETIMEDOUT");
       expect(pid, `the shim's child never announced its pid; stdout was ${JSON.stringify(result.stdout)}`).toBeGreaterThan(0);
       expect(pid).not.toBe(process.pid);
-      // spawnProbe returns only after its helper ran taskkill /T /F on the tree (src/probeSpawn.ts:50).
+      // spawnProbe returns only after its helper ran taskkill /T /F on the tree (PROBE_HELPER_SCRIPT in src/probeSpawn.ts).
       expect(isProcessRunning(pid ?? 0), `pid ${pid} started by the shim outlived its probe`).toBe(false);
     } finally {
       if (pid !== undefined && isProcessRunning(pid)) {
         killTree({ pid, detached: false });
       }
     }
+  });
+});
+
+describe("abandonedChildPid", () => {
+  const timedOut = Object.assign(new Error("spawnSync cmd.exe ETIMEDOUT"), { code: "ETIMEDOUT" });
+
+  it("returns the childPid on the first line when the backstop fired", () => {
+    expect(abandonedChildPid({ error: timedOut, stdout: '{"childPid":4242}\n{"status":null}' })).toBe(4242);
+  });
+
+  it("returns undefined when the backstop fired and the helper printed no childPid line", () => {
+    expect(abandonedChildPid({ error: timedOut, stdout: "" })).toBeUndefined();
+  });
+
+  it("returns undefined when the backstop did not fire, even with a childPid line", () => {
+    expect(abandonedChildPid({ stdout: '{"childPid":4242}\n{"status":0}' })).toBeUndefined();
+  });
+
+  it("returns undefined for a malformed childPid line", () => {
+    expect(abandonedChildPid({ error: timedOut, stdout: '{"childPid":42x}\n' })).toBeUndefined();
+  });
+});
+
+// The tree walk under test is taskkill /T, which exists only on Windows; POSIX signals a process group instead.
+describe.runIf(isWindows)("killProcessTree on a real cmd.exe tree", () => {
+  const TREE_SCRIPT = "console.log(process.pid); setInterval(function () {}, 600000);";
+  const spawnedPids: number[] = [];
+
+  afterEach(() => {
+    for (const pid of spawnedPids.splice(0)) {
+      if (pidExists(pid)) {
+        killTree({ pid, detached: false });
+      }
+    }
+  });
+
+  it("killProcessTree on the shell takes its grandchild down too", async () => {
+    // Same shell as the helper: shell: true runs the command as cmd.exe /d /s /c around one quoted command.
+    const shell = spawn(`"${process.execPath}" -e "${TREE_SCRIPT}"`, { shell: true, stdio: ["ignore", "pipe", "ignore"] });
+    const shellPid = shell.pid;
+    if (shellPid === undefined) {
+      throw new Error("the shell did not start");
+    }
+    spawnedPids.push(shellPid);
+    const exited = new Promise<void>((resolve) => shell.once("exit", () => resolve()));
+    const grandchildPid = await new Promise<number>((resolve, reject) => {
+      let text = "";
+      shell.stdout.setEncoding("utf8");
+      shell.stdout.on("data", (chunk: string) => {
+        text += chunk;
+        const line = /^(\d+)\r?\n/u.exec(text);
+        if (line !== null) {
+          resolve(Number(line[1]));
+        }
+      });
+      shell.once("exit", () => reject(new Error("the shell exited before it printed a pid")));
+    });
+    spawnedPids.push(grandchildPid);
+    killProcessTree(shellPid);
+    expect(pidExists(grandchildPid), "the grandchild outlived killProcessTree on its shell").toBe(false);
+    await exited;
+    expect(pidExists(shellPid), "the shell outlived killProcessTree").toBe(false);
   });
 });

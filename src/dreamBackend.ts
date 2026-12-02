@@ -1,8 +1,7 @@
 /** Host-CLI backends for `mem dream`: headless claude or copilot runs that read their prompt from stdin. */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { SKIP_HOOKS_ENV } from "./hookGuard.js";
 import {
@@ -15,6 +14,7 @@ import {
   type DreamConfig,
 } from "./dream.js";
 import { CMD_UNSAFE_CHARS, isSafeProbeToken, needsWindowsShell } from "./probeSpawn.js";
+import { killProcessTree } from "./processTree.js";
 
 /** What `mem dream` sends one backend: system instructions, the user turn, and the reply budget. */
 export interface DreamRequest {
@@ -257,27 +257,6 @@ export const MAX_HOST_CLI_STDOUT_BYTES = 1_048_576;
 const HOST_CLI_EXIT_GRACE_MS = 2000;
 /** limit: 2 s for a killed host CLI to exit, then reject; revisit-when: a killed CLI exits later than this. */
 export const HOST_CLI_KILL_WAIT_MS = 2000;
-
-/** Kills `pid` and its descendants: `taskkill /T /F` by absolute path on Windows, the process group on POSIX. */
-export function killProcessTree(pid: number): boolean {
-  if (process.platform === "win32") {
-    const taskkill = join(process.env["SystemRoot"] ?? "C:/Windows", "System32", "taskkill.exe");
-    const result = spawnSync(taskkill, ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
-    if (result.error === undefined && result.status === 0) {
-      return true;
-    }
-  }
-  try {
-    process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL");
-  } catch (error) {
-    // ESRCH means the process is already gone, which is the outcome asked for.
-    if (!(error instanceof Error) || Reflect.get(error, "code") !== "ESRCH") {
-      throw error;
-    }
-  }
-  // limit: failed taskkill signals only the direct pid; revisit-when: a Windows descendant survives.
-  return process.platform !== "win32";
-}
 
 /** Test seams for runHostCli: production passes none and gets the real spawn and tree kill. */
 export interface HostCliSeams {

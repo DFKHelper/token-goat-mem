@@ -275,6 +275,7 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/injectionScreen.ts` | Support | Prompt-injection screen for facts that did not come from the user | InjectionShape, INJECTION_SHAPES, ScreenableText, InjectionVerdict, shapesIn |
 | `src/pathUtils.ts` | Support | Case-folds a path for comparison on filesystems that ignore case | normalizePath, isInsideOrEqual |
 | `src/processAlive.ts` | Support | Whether a process with `pid` exists: signal 0 delivers nothing and fails with ESRCH for a pid no process holds, while EP | processIsAlive |
+| `src/processTree.ts` | Support | Support module: processTree | killProcessTree |
 | `src/projectIdentity.ts` | Support | Repository-relative identity for a project root, so a project-scoped fact survives the path it was captured at | PROJECT_IDENTITY_ENV, clearProjectIdentityCache, normalizeRemoteUrl, resolveProjectIdentity, normalizeProjectIdentity |
 | `src/timeUtils.ts` | Support | Day arithmetic shared by every age-based rule in mem: recall's `--age-days` window, preference decay, pin reconfirmation | MS_PER_DAY, daysAgoIso, parseStrictIsoTimestamp, ageInDays, formatAge |
 | `src/types.ts` | Support | Shared domain types for token-goat-mem | FACT_KINDS, FactKind, factNounPhrase, FACT_SCOPES, FactScope |
