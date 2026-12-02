@@ -1,4 +1,4 @@
-/** Source guard: no test calls process.kill itself; it goes through support/processes.ts. */
+/** Source guard: no test calls process.kill or taskkill itself; both go through support/processes.ts. */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,13 +48,17 @@ function isRawKillAccess(node: ts.Node, sf: ts.SourceFile): boolean {
   return false;
 }
 
-/** The raw kill accesses in one source text, each located by its line. */
-function rawKillSites(file: string, text: string): Finding[] {
+/** The nodes in one source text that `matches`, each located by its line. */
+function findSites(
+  file: string,
+  text: string,
+  matches: (node: ts.Node, sf: ts.SourceFile) => boolean,
+): Finding[] {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const lines = text.split("\n");
   const found: Finding[] = [];
   walk(sf, (node) => {
-    if (isRawKillAccess(node, sf)) {
+    if (matches(node, sf)) {
       const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
       found.push({ file, line, lineText: (lines[line - 1] ?? "").trim() });
     }
@@ -62,17 +66,117 @@ function rawKillSites(file: string, text: string): Finding[] {
   return found;
 }
 
+/** The raw kill accesses in one source text, each located by its line. */
+function rawKillSites(file: string, text: string): Finding[] {
+  return findSites(file, text, isRawKillAccess);
+}
+
+/** Spawn and exec entry points whose first argument is the program or the command line. */
+const SPAWN_CALLEES: ReadonlySet<string> = new Set([
+  "spawn",
+  "spawnSync",
+  "exec",
+  "execSync",
+  "execFile",
+  "execFileSync",
+]);
+/** Matches the taskkill program name in any case, bare or inside a command line. */
+const TASKKILL_TEXT = /taskkill/iu;
+
+/** Literal text an argument spells out: a string or a template's fixed parts; undefined when computed. */
+function literalText(node: ts.Expression | undefined): string | undefined {
+  if (node === undefined) {
+    return undefined;
+  }
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  if (ts.isTemplateExpression(node)) {
+    return [node.head.text, ...node.templateSpans.map((span) => span.literal.text)].join("");
+  }
+  return undefined;
+}
+
+/** The callee's name for `f()` and `obj.f()`; undefined for any other callee shape. */
+function calleeName(expression: ts.Expression): string | undefined {
+  if (ts.isIdentifier(expression)) {
+    return expression.text;
+  }
+  if (ts.isPropertyAccessExpression(expression)) {
+    return expression.name.text;
+  }
+  return undefined;
+}
+
+/** Whether `node` is a spawn or exec whose first argument literally names taskkill. */
+function isRawTaskkillCall(node: ts.Node): boolean {
+  if (!ts.isCallExpression(node)) {
+    return false;
+  }
+  const callee = calleeName(node.expression);
+  if (callee === undefined || !SPAWN_CALLEES.has(callee)) {
+    return false;
+  }
+  const command = literalText(node.arguments[0]);
+  return command !== undefined && TASKKILL_TEXT.test(command);
+}
+
+/** The raw taskkill spawns and execs in one source text, each located by its line. */
+function rawTaskkillSites(file: string, text: string): Finding[] {
+  return findSites(file, text, isRawTaskkillCall);
+}
+
+interface TestSource {
+  readonly file: string;
+  readonly full: string;
+}
+
+type SiteFinder = (file: string, text: string) => Finding[];
+
+/** Every test source except the shared helper, with its path relative to the tests directory. */
+function testSources(): TestSource[] {
+  return tsFiles(TESTS_DIR)
+    .map((full) => ({ file: relative(TESTS_DIR, full).split(sep).join("/"), full }))
+    .filter(({ file }) => file !== HELPER);
+}
+
+/** The findings of `sitesIn` across `sources` that are not allowlisted, as `file:line text` strings. */
+function unallowed(sources: TestSource[], sitesIn: SiteFinder): string[] {
+  return sources
+    .flatMap(({ file, full }) => sitesIn(file, readFileSync(full, "utf8")))
+    .filter((finding) => !ALLOWED_SITES.has(`${finding.file}:${String(finding.line)}`))
+    .map((finding) => `${finding.file}:${String(finding.line)} ${finding.lineText}`);
+}
+
 describe("raw process.kill guard", () => {
   it("finds no raw process.kill outside support/processes.ts", () => {
-    const sources = tsFiles(TESTS_DIR)
-      .map((full) => ({ file: relative(TESTS_DIR, full).split(sep).join("/"), full }))
-      .filter(({ file }) => file !== HELPER && !file.startsWith(GUARDS_DIR));
+    const sources = testSources().filter(({ file }) => !file.startsWith(GUARDS_DIR));
     expect(sources.length).toBeGreaterThan(0);
-    const findings = sources
-      .flatMap(({ file, full }) => rawKillSites(file, readFileSync(full, "utf8")))
-      .filter((finding) => !ALLOWED_SITES.has(`${finding.file}:${String(finding.line)}`))
-      .map((finding) => `${finding.file}:${String(finding.line)} ${finding.lineText}`);
-    expect(findings).toEqual([]);
+    expect(unallowed(sources, rawKillSites)).toEqual([]);
+  });
+
+  it("finds no raw taskkill spawn or exec outside support/processes.ts", () => {
+    const sources = testSources();
+    expect(sources.length).toBeGreaterThan(0);
+    expect(unallowed(sources, rawTaskkillSites)).toEqual([]);
+  });
+
+  it.each([
+    { label: "a literal spawnSync", source: 'spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)]);' },
+    { label: "an execSync command line", source: 'execSync("taskkill /F /PID 1");' },
+    { label: "a template command line", source: "exec(`taskkill /F /IM node.exe`);" },
+    { label: "an execFile in capitals", source: 'execFile("TASKKILL", ["/F"]);' },
+  ])("flags $label", ({ source }) => {
+    expect(rawTaskkillSites("fixture.ts", source)).not.toEqual([]);
+  });
+
+  it.each([
+    { label: "a node spawn of the test runtime", source: "spawnSync(process.execPath, [script]);" },
+    { label: "a taskkill name in a comment", source: "// taskkill belongs in support/processes.ts" },
+    { label: "a taskkill name in a plain const", source: 'const program = "taskkill";' },
+    { label: "a spawn of another program", source: 'spawnSync("git", ["status"]);' },
+  ])("allows $label", ({ source }) => {
+    expect(rawTaskkillSites("fixture.ts", source)).toEqual([]);
   });
 
   it.each([

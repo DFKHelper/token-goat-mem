@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 
 /** Whether pid still runs; on Linux a zombie (state Z/X), vsize 0 or a reaped /proc entry means gone. */
@@ -30,6 +31,23 @@ export function killIfRunning(pid: number, signal: NodeJS.Signals): boolean {
     }
     return false;
   }
+}
+
+export interface KillTarget {
+  readonly pid: number;
+  readonly detached: boolean;
+}
+
+/** Kills a test child's tree: taskkill /T /F on win32, else its group when detached, else the pid. */
+export function killTree(target: KillTarget): void {
+  if (!Number.isInteger(target.pid) || target.pid <= 1) {
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/T", "/F", "/PID", String(target.pid)], { stdio: "ignore" });
+    return;
+  }
+  killIfRunning(target.detached ? -target.pid : target.pid, "SIGKILL");
 }
 
 /** Probes pid with signal 0: true on success or EPERM, false on ESRCH; any other error counts as alive. */

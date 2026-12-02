@@ -255,6 +255,8 @@ export const MAX_HOST_CLI_STDOUT_BYTES = 1_048_576;
 
 /** limit: 2 s for stdout to close after exit, then kill the tree; revisit-when: a real reply needs more. */
 const HOST_CLI_EXIT_GRACE_MS = 2000;
+/** limit: 2 s for a killed host CLI to exit, then reject; revisit-when: a killed CLI exits later than this. */
+export const HOST_CLI_KILL_WAIT_MS = 2000;
 
 /** Kills `pid` and its descendants: `taskkill /T /F` by absolute path on Windows, the process group on POSIX. */
 export function killProcessTree(pid: number): boolean {
@@ -345,6 +347,7 @@ export function runHostCli(spec: HostCliSpec, request: DreamRequest, seams: Host
       process.removeListener("SIGTERM", onSigterm);
       process.kill(process.pid, "SIGTERM");
     };
+    let killWaitTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (settle: () => void): void => {
       if (settled) {
         return;
@@ -354,24 +357,34 @@ export function runHostCli(spec: HostCliSpec, request: DreamRequest, seams: Host
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
       }
+      if (killWaitTimer !== undefined) {
+        clearTimeout(killWaitTimer);
+      }
       process.removeListener("exit", killOnExit);
       process.removeListener("SIGINT", onSigint);
       process.removeListener("SIGTERM", onSigterm);
       settle();
     };
-    // Kills the tree, drops our pipe ends (a grandchild could hold them open), and settles once the child has exited.
+    // Kills the tree, drops our pipe ends (a grandchild may hold them), settles at exit or the kill bound.
     const abort = (message: string): void => {
       const killNote = killReport();
       child.stdout.destroy();
       child.stdin.destroy();
-      const settleAborted = (): void => {
-        finish(() => reject(new Error(`${message}${killNote}`)));
+      const settleAborted = (note: string): void => {
+        finish(() => reject(new Error(`${message}${note}`)));
       };
-      // An unreaped child still answers kill(pid, 0), so a killed child settles only through its exit event.
+      // An unreaped child still answers kill(pid, 0): a killed child settles on exit, or at the kill bound.
       if (treeKilled && child.exitCode === null && child.signalCode === null) {
-        child.once("exit", settleAborted);
+        const onKilledExit = (): void => {
+          settleAborted(killNote);
+        };
+        child.once("exit", onKilledExit);
+        killWaitTimer = setTimeout(() => {
+          child.removeListener("exit", onKilledExit);
+          settleAborted(`${killNote}; no exit event within ${HOST_CLI_KILL_WAIT_MS}ms of the kill`);
+        }, HOST_CLI_KILL_WAIT_MS);
       } else {
-        settleAborted();
+        settleAborted(killNote);
       }
     };
     process.once("exit", killOnExit);

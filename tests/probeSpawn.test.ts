@@ -1,6 +1,5 @@
 /** The real-launch contract of `spawnProbe` (src/probeSpawn.ts), the one place src/ starts a probe of the `mem` binary: a child that answers at once is reported as it answered, and a child that never answers is killed with everything it started when the budget expires. Every case is one of those two kinds, so no clock decides a verdict: an answering child leaves a budget it never spends, and a child that blocks forever is always cut off, whatever the machine's speed. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +9,7 @@ vi.mock("node:child_process", async (importOriginal) => (await import("./support
 
 import { spawnProbe } from "../src/probeSpawn.js";
 import { launchedPids, resetProbe } from "./support/fakeProbe.js";
-import { isProcessRunning } from "./support/processes.js";
+import { isProcessRunning, killTree } from "./support/processes.js";
 
 const isWindows = process.platform === "win32";
 /** The budget of a child that answers at once: it only bounds a hung launch and a child that answers never spends it. */
@@ -102,10 +101,11 @@ describe("spawnProbe against a child that never answers", () => {
       expect(result.errorCode, "the shim's child must be running, not finished, when the budget expires").toBe("ETIMEDOUT");
       expect(pid, `the shim's child never announced its pid; stdout was ${JSON.stringify(result.stdout)}`).toBeGreaterThan(0);
       expect(pid).not.toBe(process.pid);
+      // spawnProbe returns only after its helper ran taskkill /T /F on the tree (src/probeSpawn.ts:50).
       expect(isProcessRunning(pid ?? 0), `pid ${pid} started by the shim outlived its probe`).toBe(false);
     } finally {
       if (pid !== undefined && isProcessRunning(pid)) {
-        spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
+        killTree({ pid, detached: false });
       }
     }
   });

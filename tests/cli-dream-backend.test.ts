@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DREAM_MODEL_ENV, DREAM_URL_ENV } from "../src/dream.js";
-import { MAX_HOST_CLI_STDOUT_BYTES, runHostCli } from "../src/dreamBackend.js";
+import { HOST_CLI_KILL_WAIT_MS, MAX_HOST_CLI_STDOUT_BYTES, runHostCli } from "../src/dreamBackend.js";
 import { SKIP_HOOKS_ENV } from "../src/hookGuard.js";
 import { openStorage } from "../src/storage.js";
 import { runCli } from "./support/cli.js";
@@ -285,6 +285,33 @@ process.stdout.write(${JSON.stringify(CANDIDATE_REPLY)});
     expect(settled).toBe(false);
     child.emit("exit", null, "SIGKILL");
     await expect(pending).rejects.toThrow("timed out after 1ms");
+  });
+
+  it("settles a killed host CLI at the kill bound when its child never emits exit", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new FakeChild();
+      let settledAs: string | undefined;
+      const settled = runHostCli(FAKE_SPEC, FAKE_REQUEST, {
+        spawnChild: (() => child) as unknown as typeof spawn,
+        killProcessTree: () => true,
+      });
+      settled.then(
+        () => {
+          settledAs = "resolved";
+        },
+        () => {
+          settledAs = "rejected";
+        },
+      );
+      await vi.advanceTimersByTimeAsync(FAKE_REQUEST.timeoutMs + HOST_CLI_KILL_WAIT_MS - 1);
+      expect(settledAs, "the killed CLI must not settle before the kill bound").toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settledAs, "the killed CLI must settle once the kill bound passes").toBe("rejected");
+      await expect(settled).rejects.toThrow(`no exit event within ${HOST_CLI_KILL_WAIT_MS}ms`);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("resolves with the reply only once the CLI has exited and its stdout has closed", async () => {
