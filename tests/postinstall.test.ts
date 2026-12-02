@@ -82,7 +82,7 @@ function runPostinstall(env: Readonly<Record<string, string>> = {}, script: stri
   return { output: `${result.stdout}${result.stderr}`, exitCode: result.status ?? 1 };
 }
 
-/** Whether `pid` still runs code: a dying process answers signal 0 until it is reaped, and the kernel closes its fds (the stdout pipe's EOF) before it turns zombie, so on Linux /proc/<pid>/stat is read too: state Z or X, or a vsize of 0 (the address space is released in do_exit before the fds), means it is gone. */
+/** Whether `pid` still runs code: a dying process answers signal 0 until it is reaped, and the kernel closes its fds (the stdout pipe's EOF) before it turns zombie, so on Linux /proc/<pid>/stat is read too: state Z or X, or a vsize of 0 (the address space is released in do_exit before the fds), or no /proc entry at all (reaped after signal 0 answered), means it is gone. */
 function processIsRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -93,7 +93,8 @@ function processIsRunning(pid: number): boolean {
   try {
     stat = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
   } catch {
-    return true;
+    // Without procfs (macOS) signal 0 is the only probe; with it, a vanished entry means the pid was reaped after signal 0 answered.
+    return !existsSync("/proc/self");
   }
   // Fields after the parenthesised comm start at field 3 (state); vsize is field 23, so index 20 here.
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -197,6 +198,17 @@ describe("postinstall", () => {
     expect(result.output).toContain("mem init claude-code --user");
   });
 
+  it.skipIf(process.platform !== "linux")("reports a pid as gone when its /proc entry vanishes after signal 0 answered", () => {
+    // Above the kernel's pid ceiling (2^22), so no /proc entry can exist for it.
+    const reapedPid = 2 ** 22 + 1;
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      expect(processIsRunning(reapedPid)).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
   // Windows stops the helpers with init (its install is not detached), so only POSIX has a group to stop; the real timeout path there is covered by the hang test above.
   it.skipIf(process.platform === "win32")("stops the helpers a hook install started, not only the install itself", async () => {
     // The helper shares the stand-in init's stdout, so the pipe closes only once both are gone: the test waits on that event and on the helper's own ready line, never on a clock.
@@ -228,7 +240,14 @@ describe("postinstall", () => {
     } finally {
       stopProcessGroup(child.pid);
       if (Number.isInteger(helperPid) && processIsRunning(helperPid)) {
-        process.kill(helperPid, "SIGKILL");
+        try {
+          process.kill(helperPid, "SIGKILL");
+        } catch (error) {
+          // ESRCH means the helper was reaped after the liveness check; other errors are written out, because a throw here would replace the test's own result.
+          if (!(error instanceof Error && Reflect.get(error, "code") === "ESRCH")) {
+            process.stderr.write(`could not stop helper ${String(helperPid)}: ${String(error)}\n`);
+          }
+        }
       }
       child.stdout.destroy();
     }

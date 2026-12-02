@@ -75,7 +75,14 @@ beforeEach(async () => {
 
 afterEach(() => {
   if (hangingPid !== undefined && isAlive(hangingPid)) {
-    process.kill(hangingPid, "SIGKILL");
+    try {
+      process.kill(hangingPid, "SIGKILL");
+    } catch (error) {
+      // ESRCH means the hung process exited and was reaped after the check; any other error is written out, because a throw here would skip the scratch cleanup below.
+      if (!(error instanceof Error && Reflect.get(error, "code") === "ESRCH")) {
+        process.stderr.write(`could not stop hung host CLI ${String(hangingPid)}: ${String(error)}\n`);
+      }
+    }
   }
   hangingPid = undefined;
   if (savedPath === undefined) {
