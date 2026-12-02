@@ -263,7 +263,40 @@ process.stdout.write(${JSON.stringify(CANDIDATE_REPLY)});
     readonly stdin = new PassThrough();
     readonly stdout = new PassThrough();
     readonly stderr = new PassThrough();
+    readonly exitCode: number | null = null;
+    readonly signalCode: NodeJS.Signals | null = null;
   }
+
+  it("settles a timed-out host CLI only after its exit event, once the child is reaped", async () => {
+    const child = new FakeChild();
+    let markKilled = (): void => undefined;
+    const killed = new Promise<void>((resolve) => {
+      markKilled = (): void => resolve();
+    });
+    let settled = false;
+    const pending = runHostCli(FAKE_SPEC, { ...FAKE_REQUEST, timeoutMs: 1 }, {
+      spawnChild: (() => child) as unknown as typeof spawn,
+      killProcessTree: () => {
+        markKilled();
+        return true;
+      },
+    }).then(
+      () => {
+        settled = true;
+      },
+      (error: unknown) => {
+        settled = true;
+        throw error;
+      },
+    );
+    await killed;
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    expect(settled).toBe(false);
+    child.emit("exit", null, "SIGKILL");
+    await expect(pending).rejects.toThrow("timed out after 1ms");
+  });
 
   it("resolves with the reply only once the CLI has exited and its stdout has closed", async () => {
     const child = new FakeChild();

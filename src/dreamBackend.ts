@@ -359,12 +359,20 @@ export function runHostCli(spec: HostCliSpec, request: DreamRequest, seams: Host
       process.removeListener("SIGTERM", onSigterm);
       settle();
     };
-    // Kills the tree, drops our pipe ends (a grandchild could hold them open), and settles without `close`.
+    // Kills the tree, drops our pipe ends (a grandchild could hold them open), and settles once the child has exited.
     const abort = (message: string): void => {
       const killNote = killReport();
       child.stdout.destroy();
       child.stdin.destroy();
-      finish(() => reject(new Error(`${message}${killNote}`)));
+      const settleAborted = (): void => {
+        finish(() => reject(new Error(`${message}${killNote}`)));
+      };
+      // An unreaped child still answers kill(pid, 0), so a killed child settles only through its exit event.
+      if (treeKilled && child.exitCode === null && child.signalCode === null) {
+        child.once("exit", settleAborted);
+      } else {
+        settleAborted();
+      }
     };
     process.once("exit", killOnExit);
     process.once("SIGINT", onSigint);
