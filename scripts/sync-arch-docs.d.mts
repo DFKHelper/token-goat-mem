@@ -30,3 +30,7 @@ export interface SyncResult {
 export function runSync(repoRoot: string, options: SyncOptions): SyncResult;
 
 export function selfTest(): { pass: boolean; summary: string };
+
+export const START_MARKER: string;
+
+export const END_MARKER: string;

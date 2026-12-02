@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const START_MARKER = "<!-- ARCH_COMPONENTS_START -->";
-const END_MARKER = "<!-- ARCH_COMPONENTS_END -->";
+export const START_MARKER = "<!-- ARCH_COMPONENTS_START -->";
+export const END_MARKER = "<!-- ARCH_COMPONENTS_END -->";
 const CONFIG_FILE = ".arch-doc-sync.json";
 const UNCATEGORIZED = "Uncategorized";
 
@@ -90,7 +90,7 @@ function applyExclude(paths, excludePatterns) {
 
 /** Enumerates components via `git ls-files`, never a filesystem walk -- see module header. */
 function listComponents(repoRoot, patterns, excludePatterns) {
-  const args = ["-c", "core.quotepath=false", "ls-files", "-z", "--", ...patterns];
+  const args = ["-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...patterns];
   const result = spawnSync("git", args, { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (result.error) {
     throw new SyncError(`git ls-files failed: ${result.error.message}`);
@@ -444,7 +444,7 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
     exitCode = changed || uncategorized.length > 0 ? 1 : 0;
   } else {
     if (changed) writeFileSync(docPath, newDocText, "utf8");
-    exitCode = strictCurated && events.length > 0 ? 1 : 0;
+    exitCode = uncategorized.length > 0 || (strictCurated && events.length > 0) ? 1 : 0;
   }
 
   const jsonPayload = {
