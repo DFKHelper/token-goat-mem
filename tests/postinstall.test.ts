@@ -12,6 +12,7 @@ import { checkClaudeHookHealth, claudeHookEventsFor } from "../src/wiring.js";
 import { runCli } from "./support/cli.js";
 import { writeCheapCapableMem } from "./support/fakeMem.js";
 import { CAPABLE_PROBE, installProbe, OLD_PROBE, resetProbe } from "./support/fakeProbe.js";
+import { isProcessRunning, killIfRunning } from "./support/processes.js";
 import type { ProbeResponder } from "./support/fakeProbe.js";
 
 // The in-process `init --user` runs below script every probe of the `mem` binary, so no process starts and no budget decides a verdict.
@@ -80,25 +81,6 @@ function runPostinstall(env: Readonly<Record<string, string>> = {}, script: stri
     throw new Error(`postinstall did not finish (error: ${String(result.error?.message)}, signal: ${String(result.signal)}); stdout: ${result.stdout}; stderr: ${result.stderr}`);
   }
   return { output: `${result.stdout}${result.stderr}`, exitCode: result.status ?? 1 };
-}
-
-/** Whether `pid` still runs code: a dying process answers signal 0 until it is reaped, and the kernel closes its fds (the stdout pipe's EOF) before it turns zombie, so on Linux /proc/<pid>/stat is read too: state Z or X, or a vsize of 0 (the address space is released in do_exit before the fds), or no /proc entry at all (reaped after signal 0 answered), means it is gone. */
-function processIsRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  let stat: string;
-  try {
-    stat = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
-  } catch {
-    // Without procfs (macOS) signal 0 is the only probe; with it, a vanished entry means the pid was reaped after signal 0 answered.
-    return !existsSync("/proc/self");
-  }
-  // Fields after the parenthesised comm start at field 3 (state); vsize is field 23, so index 20 here.
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return !(fields[0] === "Z" || fields[0] === "X" || fields[20] === "0");
 }
 
 const settingsPath = (): string => join(home, ".claude", "settings.json");
@@ -203,7 +185,7 @@ describe("postinstall", () => {
     const reapedPid = 2 ** 22 + 1;
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
     try {
-      expect(processIsRunning(reapedPid)).toBe(false);
+      expect(isProcessRunning(reapedPid)).toBe(false);
     } finally {
       killSpy.mockRestore();
     }
@@ -230,24 +212,17 @@ describe("postinstall", () => {
         child.once("error", reject);
         child.once("close", () => reject(new Error(`the stand-in init ended before its helper was ready: ${seen}`)));
       });
-      expect(processIsRunning(helperPid), "the helper runs before the timeout path").toBe(true);
+      expect(isProcessRunning(helperPid), "the helper runs before the timeout path").toBe(true);
 
       // What the timeout does: spawnSync kills init, then the group is stopped.
       child.kill("SIGKILL");
       stopProcessGroup(child.pid);
       await closed;
-      expect(processIsRunning(helperPid), `helper ${String(helperPid)} still running`).toBe(false);
+      expect(isProcessRunning(helperPid), `helper ${String(helperPid)} still running`).toBe(false);
     } finally {
       stopProcessGroup(child.pid);
-      if (Number.isInteger(helperPid) && processIsRunning(helperPid)) {
-        try {
-          process.kill(helperPid, "SIGKILL");
-        } catch (error) {
-          // ESRCH means the helper was reaped after the liveness check; other errors are written out, because a throw here would replace the test's own result.
-          if (!(error instanceof Error && Reflect.get(error, "code") === "ESRCH")) {
-            process.stderr.write(`could not stop helper ${String(helperPid)}: ${String(error)}\n`);
-          }
-        }
+      if (Number.isInteger(helperPid) && isProcessRunning(helperPid)) {
+        killIfRunning(helperPid, "SIGKILL");
       }
       child.stdout.destroy();
     }
@@ -279,11 +254,7 @@ describe("postinstall", () => {
     let helperEnded = false;
     onTestFinished(() => {
       if (!helperEnded && Number.isInteger(helperPid)) {
-        try {
-          process.kill(helperPid, "SIGKILL");
-        } catch {
-          // The helper is already gone.
-        }
+        killIfRunning(helperPid, "SIGKILL");
       }
       // Read-write never blocks and satisfies a reader still waiting for a writer, so nothing stays parked in the pool.
       if (existsSync(fifo)) {

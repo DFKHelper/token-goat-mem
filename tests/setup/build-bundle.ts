@@ -1,6 +1,7 @@
 import { execSync } from "child_process";
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
+import { pidExists } from "../support/processes.js";
 import { BUNDLE_PATH, DIGEST_PATH, FORCE_BUILD_ENV, computeBuildDigest, decideBuild, readStampedDigest } from "./bundleFreshness.js";
 
 /** Private build outputs are `<bundle or stamp name>.<pid>.tmp` beside the real files. */
@@ -14,17 +15,8 @@ export interface BundleInstall {
   tempStamp: string;
 }
 
-function pidIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
 /** Removes temp build files left in dist/ by a setup that died mid-build; a file named for a live pid is never touched. */
-export function removeStaleTempFiles(root: string, isAlive: (pid: number) => boolean = pidIsAlive): void {
+export function removeStaleTempFiles(root: string, isAlive: (pid: number) => boolean = pidExists): void {
   const dir = join(root, dirname(BUNDLE_PATH));
   if (!existsSync(dir)) {return;}
   for (const name of readdirSync(dir)) {

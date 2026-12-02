@@ -10,6 +10,7 @@ vi.mock("node:child_process", async (importOriginal) => (await import("./support
 
 import { spawnProbe } from "../src/probeSpawn.js";
 import { launchedPids, resetProbe } from "./support/fakeProbe.js";
+import { isProcessRunning } from "./support/processes.js";
 
 const isWindows = process.platform === "win32";
 /** The budget of a child that answers at once: it only bounds a hung launch and a child that answers never spends it. */
@@ -75,15 +76,6 @@ describe("spawnProbe against a child that never answers", () => {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   });
 
-  function isAlive(pid: number): boolean {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   it("a direct binary that blocks forever is reported unanswered and its process is gone", () => {
     writeFileSync(join(dir, "block.cjs"), BLOCK_FOREVER, "utf8");
     const result = spawnProbe(process.execPath, [join(dir, "block.cjs")], NEVER_ANSWERS_BUDGET_MS);
@@ -91,7 +83,7 @@ describe("spawnProbe against a child that never answers", () => {
     const pids = launchedPids(process.execPath);
     expect(pids.length).toBeGreaterThan(0);
     for (const pid of pids) {
-      expect(isAlive(pid), `pid ${pid} is still alive after its probe timed out`).toBe(false);
+      expect(isProcessRunning(pid), `pid ${pid} is still alive after its probe timed out`).toBe(false);
     }
   });
 
@@ -110,9 +102,9 @@ describe("spawnProbe against a child that never answers", () => {
       expect(result.errorCode, "the shim's child must be running, not finished, when the budget expires").toBe("ETIMEDOUT");
       expect(pid, `the shim's child never announced its pid; stdout was ${JSON.stringify(result.stdout)}`).toBeGreaterThan(0);
       expect(pid).not.toBe(process.pid);
-      expect(isAlive(pid ?? 0), `pid ${pid} started by the shim outlived its probe`).toBe(false);
+      expect(isProcessRunning(pid ?? 0), `pid ${pid} started by the shim outlived its probe`).toBe(false);
     } finally {
-      if (pid !== undefined && isAlive(pid)) {
+      if (pid !== undefined && isProcessRunning(pid)) {
         spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore" });
       }
     }

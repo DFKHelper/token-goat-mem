@@ -61,9 +61,7 @@ jobs:
       # --ignore-scripts: from a lockfile npm ignores better-sqlite3's `gypfile: false` and runs node-gyp over the prebuilds it ships, which fails on a runner without a working C++ toolchain; esbuild needs no install script (its binary is an optional dependency) and ours are no-ops here.
       - run: npm ci --ignore-scripts
 
-      # Separate named steps, not one chained command: publish.yml runs these only as a side effect
-      # of `prepublishOnly`, so a failure there reads as "publish failed" without saying which check
-      # broke. Named steps put that in the Actions UI directly.
+      # Separate named steps so a failure names its check; publish.yml's publish job needs this ci job.
       - name: Lint
         run: npm run lint
 

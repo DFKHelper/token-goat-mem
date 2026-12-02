@@ -11,6 +11,7 @@ import { MAX_HOST_CLI_STDOUT_BYTES, runHostCli } from "../src/dreamBackend.js";
 import { SKIP_HOOKS_ENV } from "../src/hookGuard.js";
 import { openStorage } from "../src/storage.js";
 import { runCli } from "./support/cli.js";
+import { isProcessRunning, killIfRunning } from "./support/processes.js";
 
 /** Copilot's auto-approve-all variable; test (i) sets it true, then expects copilot to start without it. */
 const COPILOT_ALLOW_ALL_ENV = "COPILOT_ALLOW_ALL";
@@ -74,15 +75,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  if (hangingPid !== undefined && isAlive(hangingPid)) {
-    try {
-      process.kill(hangingPid, "SIGKILL");
-    } catch (error) {
-      // ESRCH means the hung process exited and was reaped after the check; any other error is written out, because a throw here would skip the scratch cleanup below.
-      if (!(error instanceof Error && Reflect.get(error, "code") === "ESRCH")) {
-        process.stderr.write(`could not stop hung host CLI ${String(hangingPid)}: ${String(error)}\n`);
-      }
-    }
+  if (hangingPid !== undefined) {
+    killIfRunning(hangingPid, "SIGKILL");
   }
   hangingPid = undefined;
   if (savedPath === undefined) {
@@ -158,18 +152,6 @@ function readLog(logPath: string): HostCallLog {
   return { argv: argv.filter((item): item is string => typeof item === "string"), stdin, cwd };
 }
 
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && Reflect.get(error, "code") === "ESRCH") {
-      return false;
-    }
-    throw error;
-  }
-}
-
 describe("mem dream host CLI backend", () => {
   it("(a) runs the claude host CLI headless on Haiku and parses its reply", async () => {
     const logPath = join(scratch, "claude.json");
@@ -213,7 +195,7 @@ describe("mem dream host CLI backend", () => {
     const result = await runCli(["dream", "--timeout", "2000"]);
     expect(result.stderr).toContain("timed out after 2000ms");
     hangingPid = Number(readFileSync(pidFile, "utf8"));
-    expect(isAlive(hangingPid)).toBe(false);
+    expect(isProcessRunning(hangingPid)).toBe(false);
   });
 
   it("(g) starts the host CLI with the hooks-skip variable set, so it never recurses into mem", async () => {
@@ -434,7 +416,7 @@ process.stdout.write(${JSON.stringify(CANDIDATE_REPLY)});
     expect(result.stderr).toContain(`wrote more than ${MAX_HOST_CLI_STDOUT_BYTES} bytes to stdout`);
     // The fake wrote its pid before it printed, so the cap can only have fired after the file existed.
     hangingPid = Number(readFileSync(pidFile, "utf8"));
-    expect(isAlive(hangingPid)).toBe(false);
+    expect(isProcessRunning(hangingPid)).toBe(false);
   });
 
   function storedFactCount(): number {
