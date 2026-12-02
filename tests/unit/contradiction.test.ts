@@ -6,6 +6,7 @@ import {
   applyContradictionUpdates,
   resolveContradictions,
   getGroundTruthFacts,
+  holdReleased,
 } from "../../src/contradiction.js";
 import { makeFact } from "../support/fact.js";
 
@@ -72,7 +73,7 @@ describe("detectContradictions", () => {
 
   it("resolves a conflict by preferring higher provenance (user over derived)", () => {
     const facts = [
-      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived" }),
+      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived", approval: "review" }),
       makeFact({ id: "user", subject: "package-manager", value: "pnpm", source_type: "user" }),
     ];
     const result = detectContradictions(facts);
@@ -204,7 +205,7 @@ describe("applyContradictionUpdates", () => {
 describe("resolveContradictions", () => {
   it("returns a fully-resolved fact list in one call", () => {
     const facts = [
-      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived" }),
+      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived", approval: "review" }),
       makeFact({ id: "user", subject: "package-manager", value: "pnpm", source_type: "user" }),
     ];
     const { facts: resolved, groups } = resolveContradictions(facts);
@@ -234,5 +235,29 @@ describe("getGroundTruthFacts", () => {
     ];
     const { facts: resolved } = resolveContradictions(facts);
     expect(getGroundTruthFacts(resolved)).toHaveLength(0);
+  });
+});
+
+describe("holdReleased keeps a hold while its holder still stands and is usable", () => {
+  const usable = (): boolean => true;
+
+  it("releases a hold whose holder is gone", () => {
+    expect(holdReleased(undefined, usable)).toBe(true);
+  });
+
+  it("keeps the hold while an active holder is usable, and releases it when the holder is unusable", () => {
+    const holder = makeFact({ id: "holder", status: "active" });
+    expect(holdReleased(holder, usable)).toBe(false);
+    expect(holdReleased(holder, () => false)).toBe(true);
+  });
+
+  it("releases the hold for an ineligible pending holder that is usable, since a held holder is not live", () => {
+    const holder = makeFact({ id: "holder", status: "pending", source_type: "derived", approval: null });
+    expect(holdReleased(holder, usable)).toBe(true);
+  });
+
+  it("releases the hold for an eligible pending holder, which no longer stands as a holder", () => {
+    const holder = makeFact({ id: "holder", status: "pending", source_type: "user" });
+    expect(holdReleased(holder, usable)).toBe(true);
   });
 });

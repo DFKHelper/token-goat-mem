@@ -220,7 +220,7 @@ describe("detectContradictions", () => {
         id: "derived-newer",
         subject: "package-manager",
         value: "npm",
-        source_type: "derived",
+        source_type: "derived", approval: "review",
         captured_at: "2026-06-01T00:00:00.000Z",
       }),
       makeFact({
@@ -308,7 +308,7 @@ describe("detectContradictions", () => {
         id: "derived-old",
         subject: "package-manager",
         value: "pnpm",
-        source_type: "derived",
+        source_type: "derived", approval: "review",
         captured_at: "2026-01-01T00:00:00.000Z",
       }),
     ];
@@ -453,7 +453,7 @@ describe("detectContradictions", () => {
 
   it("resolves independent subject+scope buckets separately in the same call", () => {
     const facts = [
-      makeFact({ id: "pm-derived", subject: "package-manager", value: "npm", source_type: "derived" }),
+      makeFact({ id: "pm-derived", subject: "package-manager", value: "npm", source_type: "derived", approval: "review" }),
       makeFact({ id: "pm-user", subject: "package-manager", value: "pnpm", source_type: "user" }),
       makeFact({ id: "tf-a", subject: "test-framework", value: "vitest", captured_at: "2026-02-01T00:00:00.000Z" }),
       makeFact({ id: "tf-b", subject: "test-framework", value: "jest", captured_at: "2026-02-01T00:00:00.000Z" }),
@@ -465,6 +465,15 @@ describe("detectContradictions", () => {
     const byResolution = new Map(result.groups.map((group) => [group.subject, group.resolution]));
     expect(byResolution.get("package-manager")).toBe("resolved");
     expect(byResolution.get("test-framework")).toBe("contested");
+  });
+
+  it("an unapproved derived challenger never bridges two scope buckets", () => {
+    const alpha = makeFact({ id: "user-alpha", subject: "package-manager", value: "pnpm", scopeRoot: "C:/Projects/alpha" });
+    const beta = makeFact({ id: "user-beta", subject: "package-manager", value: "npm", scopeRoot: "C:/Projects/beta", scopeRepo: "example.com/org/beta" });
+    const challenger = makeFact({ id: "derived-bridge", kind: "fact", source_type: "derived", subject: "package-manager", value: "yarn", scopeRoot: "C:/Projects/alpha", scopeRepo: "example.com/org/beta" });
+    const { updates } = detectContradictions([alpha, beta, challenger]);
+    expect(updates.filter((update) => update.nextStatus === "superseded" || update.nextStatus === "contested")).toEqual([]);
+    expect(updates).toContainEqual(expect.objectContaining({ factId: "derived-bridge", nextStatus: "pending" }));
   });
 });
 
@@ -509,7 +518,7 @@ describe("applyContradictionUpdates", () => {
 describe("resolveContradictions", () => {
   it("combines detection and application into a fully-resolved fact list plus groups", () => {
     const facts = [
-      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived" }),
+      makeFact({ id: "derived", subject: "package-manager", value: "npm", source_type: "derived", approval: "review" }),
       makeFact({ id: "user", subject: "package-manager", value: "pnpm", source_type: "user" }),
     ];
 
@@ -571,6 +580,15 @@ describe("getGroundTruthFacts", () => {
     const groundTruth = getGroundTruthFacts(facts).map((fact) => fact.id);
 
     expect(groundTruth.sort()).toEqual(["active", "pinned"]);
+  });
+
+  it("withholds a stored-active row its own gate holds, the same as a row stored pending", () => {
+    const facts = [
+      makeFact({ id: "active", status: "active" }),
+      makeFact({ id: "lag-held", status: "active", kind: "preference", source_type: "derived" }),
+    ];
+
+    expect(getGroundTruthFacts(facts).map((fact) => fact.id)).toEqual(["active"]);
   });
 
   it("never surfaces a fact that resolveContradictions just marked contested", () => {

@@ -216,6 +216,7 @@ export function runCommentCheck({ write = false, root = REPO_ROOT, files } = {})
   const findings = [];
   for (const file of files ?? trackedSources(root)) {
     const path = join(root, file);
+    if (!existsSync(path)) continue;
     const text = readFileSync(path, "utf8");
     const { out, count } = joinComments(text, file);
     if (count > 0) {

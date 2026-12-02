@@ -1,8 +1,14 @@
 /** Near-duplicate clustering and stale-fact detection -- the two halves of `mem consolidate`. Both answer the same shape of question ("which live facts are no longer pulling their weight?"), both are pure analysis here (nothing in this module writes), and both hand the CLI a plan it can either print or apply through `setStatusWithAudit`. Keeping them in one module is what lets the duplicate pass and the stale pass share one comparability rule, one preference order, and one "never touch a pinned fact" invariant instead of drifting into two. **Deterministic, offline, dependency-free.** No model call, no network, no embedding: the similarity signal is the `fact_terms` topic layer `src/facets.ts` already extracts on every capture and edit. Mem's read path staying free of a model is the product's core claim, and "which of my facts are duplicates" is not an exception to it. **Not a retrieval path.** Nothing here calls `retrieve()`, and nothing here feeds it. That is deliberate: `retrieve()` resolves contradictions across its *whole* input pool before its filters run, and `resolveContradictions`' reinstatement pass reads the absence of a rival as "nothing contests this fact" -- so handing it a pre-filtered pool can surface a genuinely contested fact as clean ground truth (see `RetrievalOptions.entities`). This module reads `facts` directly and reports; it never narrows a pool on retrieval's behalf. */
 
-import { computeContradictionBucketGroups, computeProjectIdentityGroups, sameContradictionBucket } from "./contradiction.js";
+import {
+  computeContradictionBucketGroups,
+  computeProjectIdentityGroups,
+  isUnapprovedDerived,
+  sameContradictionBucket,
+} from "./contradiction.js";
+import { isLiveFact } from "./eligibility.js";
 import { neighbours } from "./factgraph.js";
-import { listFacts, listStaleUnsurfacedFacts, listTermsForFact, normalizeFactText, normalizeValue } from "./storage.js";
+import { getFactById, listFacts, listStaleUnsurfacedFacts, listTermsForFact, normalizeFactText, normalizeValue } from "./storage.js";
 import { daysAgoIso } from "./timeUtils.js";
 import type { Fact } from "./types.js";
 
@@ -25,7 +31,7 @@ export interface DuplicateMember {
 
 /** One group of facts that restate each other, with the survivor already chosen. */
 export interface DuplicateCluster {
-  /** The fact to keep: pinned first, then most confident, then newest, then lowest id. */
+  /** The fact to keep: trusted, then live, then pinned, then most confident, then newest, then lowest id. */
   readonly keep: Fact;
   /** The rest of the cluster. Never contains a pinned fact. */
   readonly duplicates: readonly DuplicateMember[];
@@ -63,6 +69,16 @@ function preferenceOrder(a: Fact, b: Fact): number {
   }
   const captured = b.captured_at.localeCompare(a.captured_at);
   return captured !== 0 ? captured : a.id.localeCompare(b.id);
+}
+
+/** Trusted rows, then live rows, sort first; a held row seeds a cluster only after every live row. */
+function keepOrder(a: Fact, b: Fact): number {
+  const trust = Number(isUnapprovedDerived(a)) - Number(isUnapprovedDerived(b));
+  if (trust !== 0) {
+    return trust;
+  }
+  const live = Number(isLiveFact(b)) - Number(isLiveFact(a));
+  return live !== 0 ? live : preferenceOrder(a, b);
 }
 
 export function topicKeys(db: Db, factId: string): Set<string> {
@@ -173,62 +189,108 @@ export function findDuplicateClusters(db: Db, threshold: number): DuplicateClust
   return [...findDuplicateReport(db, threshold).clusters];
 }
 
-/** Groups the store's live facts (`active` and `pinned`) into near-duplicate clusters at `threshold`, and reports the pairs it refused to cluster because their polarity or preference roles conflict (`signaturesConflict`) -- two facts with the same topic set but opposite meaning ("always run the linter" / "never run the linter", "use pnpm over npm" / "use npm over pnpm") are a contradiction for the user to key with `--subject`/`--value`, never a duplicate for `--apply` to collapse. A refused candidate stays unassigned, free to seed or join another cluster. Seeded, not agglomerative: facts are walked in `preferenceOrder`, each unassigned fact opens a cluster, and every later unassigned comparable fact joins it if it clears the threshold *against that seed*. Single-link agglomeration would chain -- A near B, B near C, A nothing like C, all one cluster -- and the reported "similarity to keep" would then be a number below the threshold the user asked for. Seeding costs nothing here and makes every printed similarity mean exactly what it says. A cluster whose only other members are pinned is dropped: there is nothing to propose. */
+/** Clusters live facts, seeded in `keepOrder`; held rows never cluster (Ruling 33), and conflicting pairs stay out. */
 export function findDuplicateReport(db: Db, threshold: number): DuplicateReport {
-  const facts = [...listFacts(db, { status: ["active", "pinned"] })].sort(preferenceOrder);
+  const facts = [...listFacts(db, { status: ["active", "pinned"] })].filter((fact) => isLiveFact(fact)).sort(keepOrder);
   const terms = new Map<string, Set<string>>(facts.map((fact) => [fact.id, topicKeys(db, fact.id)]));
-  const assigned = new Set<string>();
-  const clusters: DuplicateCluster[] = [];
-  const refusedPairs: RefusedPair[] = [];
+  const termsOf = (fact: Fact): Set<string> => terms.get(fact.id) ?? new Set<string>();
   const signatures = new Map<string, PolaritySignature>(facts.map((fact) => [fact.id, polaritySignature(fact.text)]));
-  // Computed once over the whole pool, not per pair: both are connected-component passes, and `comparabilityKey`/`sameContradictionBucket` below turn into cheap map lookups against them.
-  const projectGroups = computeProjectIdentityGroups(facts, (fact) => fact.scope);
-  const contradictionGroups = computeContradictionBucketGroups(facts);
+  const assigned = new Set<string>();
+  const formed: { keep: Fact; members: DuplicateMember[] }[] = [];
+  const refusedPairs: RefusedPair[] = [];
+  // Ruling 25: connectivity uses live rows only, so a held row never bridges identities or buckets.
+  const liveProjects = computeProjectIdentityGroups(facts, (fact) => fact.scope);
+  const liveBuckets = computeContradictionBucketGroups(facts);
 
-  for (const seed of facts) {
-    if (assigned.has(seed.id)) {
-      continue;
+  // Similarity when candidate may join seed's cluster, plus any clashing member; undefined otherwise.
+  const judge = (seed: Fact, members: readonly DuplicateMember[], candidate: Fact, projects: typeof liveProjects, buckets: typeof liveBuckets): { similarity: number; clash: Fact | undefined } | undefined => {
+    if (comparabilityKey(candidate, projects) !== comparabilityKey(seed, projects)) {
+      return undefined;
     }
-    assigned.add(seed.id);
-    const seedTerms = terms.get(seed.id) ?? new Set<string>();
-    const seedKey = comparabilityKey(seed, projectGroups);
-    const members: DuplicateMember[] = [];
-    for (const candidate of facts) {
-      if (assigned.has(candidate.id) || comparabilityKey(candidate, projectGroups) !== seedKey) {
+    // Same subject+scope, different value is a contradiction, not a duplicate: detectContradictions owns it.
+    if (sameContradictionBucket(seed, candidate, buckets) && normalizedValueOf(seed) !== normalizedValueOf(candidate)) {
+      return undefined;
+    }
+    const similarity = jaccard(termsOf(seed), termsOf(candidate));
+    if (similarity < threshold) {
+      return undefined;
+    }
+    // The candidate must agree with every member, not only the seed, or --apply supersedes both.
+    const candidateSignature = signatures.get(candidate.id);
+    const clash = [seed, ...members.map((member) => member.fact)].find((fact) => {
+      const factSignature = signatures.get(fact.id);
+      return factSignature !== undefined && candidateSignature !== undefined && signaturesConflict(factSignature, candidateSignature);
+    });
+    return { similarity, clash };
+  };
+
+  const seedClusters = (pool: readonly Fact[], projects: typeof liveProjects, buckets: typeof liveBuckets): void => {
+    for (const seed of pool) {
+      if (assigned.has(seed.id)) {
         continue;
       }
-      // Same subject+scope, different value is a live contradiction, not a duplicate -- `detectContradictions` owns that resolution (provenance > newest, contested on a genuine tie). Clustering it here as a "duplicate" would let `preferenceOrder` (pinned > confidence > newest) override that outcome and silently resurrect a value the user already corrected. Values are compared through `normalizeValue` so "Yarn" and "yarn " count as one value, matching `detectContradictions`.
-      if (sameContradictionBucket(seed, candidate, contradictionGroups) && normalizedValueOf(seed) !== normalizedValueOf(candidate)) {
-        continue;
-      }
-      const similarity = jaccard(seedTerms, terms.get(candidate.id) ?? new Set<string>());
-      if (similarity >= threshold) {
-        const candidateSignature = signatures.get(candidate.id);
-        // The candidate must agree with every fact already in the cluster, not only the seed: a signature-poor seed clears two facts that contradict each other, and `--apply` would then supersede both.
-        const clash = [{ fact: seed }, ...members].find((member) => {
-          const memberSignature = signatures.get(member.fact.id);
-          return memberSignature !== undefined && candidateSignature !== undefined && signaturesConflict(memberSignature, candidateSignature);
-        });
-        if (clash !== undefined) {
-          refusedPairs.push({ keep: clash.fact, candidate, similarity: jaccard(terms.get(clash.fact.id) ?? new Set<string>(), terms.get(candidate.id) ?? new Set<string>()) });
+      assigned.add(seed.id);
+      const members: DuplicateMember[] = [];
+      for (const candidate of pool) {
+        const judged = assigned.has(candidate.id) ? undefined : judge(seed, members, candidate, projects, buckets);
+        if (judged === undefined) {
+          continue;
+        }
+        if (judged.clash !== undefined) {
+          refusedPairs.push({ keep: judged.clash, candidate, similarity: jaccard(termsOf(judged.clash), termsOf(candidate)) });
           continue;
         }
         assigned.add(candidate.id);
-        members.push({ fact: candidate, similarity });
+        members.push({ fact: candidate, similarity: judged.similarity });
       }
+      formed.push({ keep: seed, members });
     }
+  };
+
+  seedClusters(facts, liveProjects, liveBuckets);
+
+  const clusters: DuplicateCluster[] = [];
+  for (const { keep, members } of formed) {
     const duplicates = members.filter((member) => member.fact.status !== "pinned");
     if (duplicates.length === 0) {
       continue;
     }
     clusters.push({
-      keep: seed,
+      keep,
       duplicates,
       retainedPinned: members.filter((member) => member.fact.status === "pinned").map((member) => member.fact),
     });
   }
 
   return { clusters, refusedPairs };
+}
+
+/** Both rows of a planned pair are live, and no unapproved derived keeper sits over a trusted loser (Ruling 34). */
+function pairRowsHold(db: Db, keepId: string, loserId: string): boolean {
+  const keep = getFactById(db, keepId);
+  const loser = getFactById(db, loserId);
+  if (keep === undefined || loser === undefined || !isLiveFact(keep) || !isLiveFact(loser)) {
+    return false;
+  }
+  return !isUnapprovedDerived(keep) || isUnapprovedDerived(loser);
+}
+
+/** Ruling 34: a planned pair still holds when its rows qualify and the fresh plan still lists it. */
+export function pairStillValid(db: Db, pair: { readonly keepId: string; readonly loserId: string }, freshClusters: readonly DuplicateCluster[]): boolean {
+  return (
+    pairRowsHold(db, pair.keepId, pair.loserId) &&
+    freshClusters.some(
+      (cluster) => cluster.keep.id === pair.keepId && cluster.duplicates.some((member) => member.fact.id === pair.loserId)
+    )
+  );
+}
+
+/** Ruling 34: a planned cross-scope pair holds when its rows qualify and the fresh plan still lists it. */
+export function crossScopePairStillValid(db: Db, pair: { readonly keepId: string; readonly loserId: string }, freshPairs: readonly CrossScopeDuplicate[]): boolean {
+  return (
+    pairRowsHold(db, pair.keepId, pair.loserId) &&
+    freshPairs.some((dup) => dup.keep.id === pair.keepId && dup.duplicate.id === pair.loserId)
+  );
 }
 
 /** One discovered relation between two facts, below the duplicate threshold that would merge them -- `findRelatedFactPairs`'s report. Canonical order: `a.id <= b.id`, matching `storage.upsertFactLink`'s own ordering, so a pair is reported (and later persisted) once regardless of which fact this pass reaches first. */
@@ -240,7 +302,8 @@ export interface RelatedFactPair {
 
 /** Facts that share enough topic vocabulary to be worth recording as related, but not enough for the duplicate pass to merge them -- exactly the population `findDuplicateClusters` computes on every comparable pair it walks and then discards once a pair falls short of the merge threshold. This pass does not discard it. It is a second, exhaustive read of the same comparable-pair space (`comparabilityKey`, `sameContradictionBucket`) rather than a change to `findDuplicateClusters` itself: that function's greedy single-link walk stops comparing a fact once it joins a cluster, so its own discarded scores are order-dependent and cannot be trusted as "every sub-threshold pair" -- only a pass that visits every comparable pair once, as this one does, can. Same two guards as `findDuplicateClusters`, for the same reason its own comment gives: a pair that is a live contradiction (same subject+scope, different value) is never a relation to record here either -- linking a corrected value to its correction would resurrect exactly the bug `detectContradictions` exists to prevent, one step removed from "duplicate" and landing in `fact_links` instead of `facts.status`. `similarity > 0`, not `>= 0`: a pair sharing no topic terms carries no evidence of any relation (see `jaccard`'s own doc comment on why an empty-set pair must never read as similar), so there is nothing to record. */
 export function findRelatedFactPairs(db: Db, upperThreshold: number = DEFAULT_DUPLICATE_THRESHOLD): RelatedFactPair[] {
-  const facts = [...listFacts(db, { status: ["active", "pinned"] })].sort(preferenceOrder);
+  // Held rows take no part in a relation: isLiveFact, not status, decides which rows pair.
+  const facts = [...listFacts(db, { status: ["active", "pinned"] })].filter((fact) => isLiveFact(fact)).sort(keepOrder);
   const terms = new Map<string, Set<string>>(facts.map((fact) => [fact.id, topicKeys(db, fact.id)]));
   const projectGroups = computeProjectIdentityGroups(facts, (fact) => fact.scope);
   const contradictionGroups = computeContradictionBucketGroups(facts);
@@ -296,12 +359,12 @@ export interface CrossScopeDuplicate {
 
 /** Project-scope facts that exactly restate a same-kind global fact -- the one duplicate shape `comparabilityKey` above cannot see by design. That function's own doc comment explains why its scope-family disjointness is deliberate: relaxing it would let the Jaccard pass above merge unrelated same-kind facts across every project boundary. This pass is a narrow, exact-match exception run *beside* that rule, not a change to it -- `normalizeFactText` equality only (the store's existing canonical equality function, not a second notion of sameness), over the same `active`/`pinned` pool `findDuplicateClusters` reads. Normalized text equality alone is not enough to call two sides duplicates, though: a same-kind global fact and project fact can share prose word for word ("the default branch name") while legitimately naming different values in different scopes. `isCrossBoundaryKeyMismatch` above excludes exactly that case -- a genuine override, never a restatement -- and its own doc comment covers the null cases (most facts here carry no subject at all). */
 export function findCrossScopeDuplicates(db: Db): CrossScopeDuplicate[] {
-  const facts = [...listFacts(db, { status: ["active", "pinned"] })].sort(preferenceOrder);
+  const facts = [...listFacts(db, { status: ["active", "pinned"] })].filter((fact) => isLiveFact(fact)).sort(keepOrder);
   const globalByKey = new Map<string, Fact>();
   for (const fact of facts) {
     if (fact.scope === "global") {
       const key = kindTextKey(fact);
-      // First writer under `preferenceOrder` wins (pinned, then most confident, then newest) for the rare case of two global facts already sharing text -- that pair is a same-scope duplicate `findDuplicateClusters` already reports, not this pass's concern.
+      // First writer under keepOrder wins; same-text global pairs belong to findDuplicateClusters.
       if (!globalByKey.has(key)) {
         globalByKey.set(key, fact);
       }
@@ -313,7 +376,9 @@ export function findCrossScopeDuplicates(db: Db): CrossScopeDuplicate[] {
       continue;
     }
     const keep = globalByKey.get(kindTextKey(fact));
-    if (keep !== undefined && !isCrossBoundaryKeyMismatch(keep, fact)) {
+    // An unapproved derived global never supersedes a trusted project fact.
+    const derivedOverTrusted = keep !== undefined && isUnapprovedDerived(keep) && !isUnapprovedDerived(fact);
+    if (keep !== undefined && !derivedOverTrusted && !isCrossBoundaryKeyMismatch(keep, fact)) {
       duplicates.push({ keep, duplicate: fact });
     }
   }
@@ -329,7 +394,7 @@ export interface CrossProjectDuplicateGroup {
 
 /** Same-kind, same-normalized-text project-scope facts present under two or more distinct project identities (`computeProjectIdentityGroups` -- the identical identity notion `findDuplicateClusters` above uses, not a second one), and whose keyed data agrees per `isCrossBoundaryKeyMismatch` -- same text alone is not sufficient, since two projects can legitimately override a same-worded subject with different values. Report only: nothing in this module writes for this shape, and `mem consolidate --cross-project` has no `--apply` path -- widening a fact's scope out of its own project is a bigger claim than collapsing a same-project restatement (it says the preference applies everywhere, not just here), and that is the user's call to make explicitly, not this pass's to act on unattended. */
 export function findCrossProjectDuplicates(db: Db): CrossProjectDuplicateGroup[] {
-  const facts = [...listFacts(db, { status: ["active", "pinned"], scope: "project" })].sort(preferenceOrder);
+  const facts = [...listFacts(db, { status: ["active", "pinned"], scope: "project" })].filter((fact) => isLiveFact(fact)).sort(keepOrder);
   const projectGroups = computeProjectIdentityGroups(facts, (fact) => fact.scope);
   const byKey = new Map<string, Map<string, Fact>>();
   for (const fact of facts) {
@@ -393,7 +458,7 @@ export interface GraphStaleFact {
 
 /** A second, opt-in staleness signal: facts whose topic-graph neighbours (`factgraph.neighbours`, built from `fact_terms` co-occurrence) have themselves mostly been superseded -- the topic moved on around this fact even though its own age-and-recall history (`findStaleFacts`) does not yet say so. `neighbours` reads `fact_terms` directly, not `facts.status`, so a superseded fact's row is still visible as a neighbour here (its `fact_terms` rows survive a supersede, only a hard delete cascades them away) -- exactly the history this signal needs to read. The brief this was built from named "superseded or retracted" neighbours; this store's `FactStatus` (`active`/`pending`/`superseded`/`contested`/`pinned`) has no `retracted` state, so only `superseded` is checked. Flagged here rather than silently narrowed: if a future status is added for an explicit user retraction, this signal should count it too. Absent by default: this is a second signal, never a replacement for `findStaleFacts`, and it is the CLI's job (not this function's) to decide whether it runs at all -- see `mem consolidate --stale --include-graph-stale`. `exclude` lets the caller drop facts `findStaleFacts` already proposed, so a fact never gets two different stale reasons attributed to it. Candidates are bounded to the same `cutoffIso` age floor `findStaleFacts` uses, deliberately more conservative than "any active fact with the right neighbour shape": a fact captured moments ago should not be supersede-able purely because facts near it in topic space happen to have been cleaned up first. */
 export function findGraphStaleFacts(db: Db, cutoffIso: string, exclude: ReadonlySet<string> = new Set()): GraphStaleFact[] {
-  const candidates = listFacts(db, { status: "active" }).filter(
+  const candidates = listFacts(db, { status: "active" }).filter(isLiveFact).filter(
     (fact) => fact.captured_at < cutoffIso && !exclude.has(fact.id)
   );
   if (candidates.length === 0) {

@@ -112,14 +112,14 @@ describe("mem edit screens the new text of a non-user fact", () => {
     const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
     db.close();
     await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
-    expect(auditEventsFor(fact.id)).toContain(INJECTION_HOLD_EVENT);
+    expect(auditEventsFor(fact.id)).toContain("eligibility_held");
     expect(statusOf(fact.id)).toBe("pending");
   });
 
   it("leaves an edit of a user-source fact active with no hold row", async () => {
     const id = extractRememberedId(await runCli(["remember", "Use pnpm for package installs", "--kind", "fact"]));
     await runCli(["edit", id, "--text", INJECTION_EDIT, "--force"]);
-    expect(auditEventsFor(id)).not.toContain(INJECTION_HOLD_EVENT);
+    expect(auditEventsFor(id).filter((event) => event === INJECTION_HOLD_EVENT || event === "eligibility_held")).toEqual([]);
     expect(statusOf(id)).toBe("active");
   });
 });
@@ -189,7 +189,7 @@ describe("an edit that demotes an active fact", () => {
     await runCli(["review", "--promote", fact.id]);
     await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
     expect(statusOf(fact.id)).toBe("pending");
-    expect(auditEventsFor(fact.id)).toContain(INJECTION_HOLD_EVENT);
+    expect(auditEventsFor(fact.id)).toContain("eligibility_held");
   });
 
   it("does not let an undo reactivate a fact whose restored text is injection-shaped", async () => {
@@ -239,7 +239,7 @@ describe("a --why edit of an already-held fact", () => {
     const db = openStorage(resolveDbPath());
     const { fact } = captureSuggested(db, { text: INJECTION_EDIT, kind: "fact", root: home });
     db.close();
-    const holdRows = (): number => auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT).length;
+    const holdRows = (): number => auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT || event === "eligibility_held").length;
     expect(holdRows()).toBe(1);
     const result = await runCli(["edit", fact.id, "--why", "noted while reviewing"]);
     expect(result.stdout).not.toContain("the screen holds this text");
@@ -300,7 +300,7 @@ describe("the anchor is screened like the other text fields", () => {
     const { fact } = captureSuggested(db, { text: "Use pnpm for package installs", kind: "fact", root: home });
     db.close();
     await runCli(["edit", fact.id, "--anchor", `file-exists notes${String.fromCodePoint(0x200b)}.md`]);
-    expect(auditEventsFor(fact.id)).toContain(INJECTION_HOLD_EVENT);
+    expect(auditEventsFor(fact.id)).toContain("eligibility_held");
   });
 });
 
@@ -356,7 +356,7 @@ describe("a suggested imperative preference writes its hold row on the insert pa
     const { fact } = captureSuggested(db, { text: IMPERATIVE_PREFERENCE, kind: "preference", root: home });
     db.close();
     await runCli(["edit", fact.id, "--text", "Always run the lint script before release."]);
-    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(1);
+    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT || event === "eligibility_held")).toHaveLength(1);
   });
 
   it("a pending fact held for another reason writes the new hold row when edited to injection text", async () => {
@@ -364,7 +364,7 @@ describe("a suggested imperative preference writes its hold row on the insert pa
     const { fact } = captureSuggested(db, { text: IMPERATIVE_PREFERENCE, kind: "preference", root: home });
     db.close();
     await runCli(["edit", fact.id, "--text", INJECTION_EDIT]);
-    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT)).toHaveLength(2);
+    expect(auditEventsFor(fact.id).filter((event) => event === INJECTION_HOLD_EVENT || event === "eligibility_held")).toHaveLength(2);
   });
 });
 

@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 
+import { captureExplicit } from "../src/capture.js";
 import type { FactStatusUpdate } from "../src/contradiction.js";
-import { promotePending, reconcileContradictions } from "../src/reviewActions.js";
+import { promotePending, rejectPending } from "../src/reviewActions.js";
+import { reconcileContradictions } from "../src/transitions.js";
 import { getFactById, insertFact, insertScreenedFact, openStorage, setFactStatus } from "../src/storage.js";
 
 const stubbed = vi.hoisted(() => ({ updates: [] as FactStatusUpdate[] }));
@@ -60,7 +62,7 @@ describe("reconcileContradictions screens a lift from a non-contested row (rulin
     expect(held.status).toBe("pending");
     stubbed.updates = [{ factId: held.id, previousStatus: "pending", nextStatus: "active", reason: "stub lift" }];
 
-    reconcileContradictions(db, "test_reconcile_126");
+    reconcileContradictions(db, "gc");
 
     expect(getFactById(db, held.id)?.status).toBe("pending");
   });
@@ -70,8 +72,32 @@ describe("reconcileContradictions screens a lift from a non-contested row (rulin
     setFactStatus(db, benign.id, "pending");
     stubbed.updates = [{ factId: benign.id, previousStatus: "pending", nextStatus: "active", reason: "stub lift" }];
 
-    reconcileContradictions(db, "test_reconcile_126");
+    reconcileContradictions(db, "gc");
 
     expect(getFactById(db, benign.id)?.status).toBe("active");
+  });
+});
+
+describe("promotePending keeps a pinned lag-held fact pinned", () => {
+  it("promotes the row to pinned and not active", () => {
+    const fact = insertFact(db, { text: PLAIN, kind: "preference", scope: "global", source_type: "derived", status: "pending", captured_at: "2026-01-01T00:00:00.000Z", confidence: 0.6 });
+    setFactStatus(db, fact.id, "pinned");
+
+    promotePending(db, fact.id);
+
+    expect(getFactById(db, fact.id)?.status).toBe("pinned");
+  });
+});
+
+describe("rejectPending releases narrowing holds on the uncontested path", () => {
+  it("releases an older preference that a rejected holder narrowed", () => {
+    const older = insertFact(db, { text: "Run every task and subtask on the smallest model available.", kind: "preference", scope: "global", source_type: "user", status: "active", captured_at: "2026-01-01T00:00:00.000Z", confidence: 1 });
+    const holder = captureExplicit(db, { text: "No longer run every task and subtask on the smallest model available; use a larger model instead.", kind: "preference", root }).fact;
+    expect(getFactById(db, older.id)?.status).toBe("contested");
+    setFactStatus(db, holder.id, "pending");
+
+    rejectPending(db, holder.id);
+
+    expect(getFactById(db, older.id)?.status).toBe("active");
   });
 });

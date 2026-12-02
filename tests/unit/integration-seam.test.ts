@@ -1315,7 +1315,7 @@ describe("buildHintFormat", () => {
       makeFact({ id: `${kind}-1`, text: `${kind} about something unrelated`, kind, scope: "global", scopeRoot: null, captured_at: `2026-01-0${index + 1}T00:00:00.000Z` })
     );
     for (const query of ["", "what is the lint setup"]) {
-      const { results } = await retrieve(facts, { query, root, hintFormat: true, limit: 100 });
+      const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query, root, hintFormat: true, limit: 100 });
       expect(results).toHaveLength(4);
       for (const result of results) {
         expect(result.score, `${result.fact.kind} query=${JSON.stringify(query)}`).toBe(0);
@@ -1406,7 +1406,7 @@ describe("buildHintFormat", () => {
       expect(STOPWORDS.has(negation), negation).toBe(false);
     }
     const facts = [bareFact("negated", "do not use npm", "correction"), bareFact("plain", "use yarn", "preference")];
-    const { results } = await retrieve(facts, { query: "not", root, hintFormat: true, limit: 10 });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "not", root, hintFormat: true, limit: 10 });
     const byId = new Map(results.map((result) => [result.fact.id, result.score]));
     expect(byId.get("plain")).toBe(0);
     expect(byId.get("negated") ?? 0).toBeGreaterThan(0);
@@ -1414,11 +1414,11 @@ describe("buildHintFormat", () => {
     // `n't` contractions keep their negation through the apostrophe split, on both sides.
     const contracted = [bareFact("dont", "don't use npm", "correction"), bareFact("cant", "can't push to main", "correction"), bareFact("wont", "won't merge without review", "correction")];
     for (const [query, expected] of [["never do not", "dont"], ["cannot not", "cant"], ["do not merge", "wont"]] as const) {
-      const scored = await retrieve(contracted, { query, root, hintFormat: true, limit: 10 });
+      const scored = await retrieve(contracted, { screenHeldIds: new Set<string>(), query, root, hintFormat: true, limit: 10 });
       const hit = scored.results.find((result) => result.fact.id === expected);
       expect(hit?.score ?? 0, `${query} -> ${expected}`).toBeGreaterThan(0);
     }
-    const stopOnly = await retrieve(contracted, { query: "do", root, hintFormat: true, limit: 10 });
+    const stopOnly = await retrieve(contracted, { screenHeldIds: new Set<string>(), query: "do", root, hintFormat: true, limit: 10 });
     for (const result of stopOnly.results) {
       expect(result.score, `stopword-only query vs ${result.fact.id}`).toBe(0);
     }

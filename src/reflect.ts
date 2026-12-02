@@ -5,6 +5,7 @@ import type { Command } from "commander";
 
 import { assertTranscriptReadable, guard, resolveRoot, shortFactId, withDb } from "./cliRuntime.js";
 import { readHookEnvelope } from "./hook-envelope.js";
+import { hooksSkipped } from "./hookGuard.js";
 import { isBoundToRoot } from "./projectIdentity.js";
 import { findRelatedFacts } from "./related.js";
 import { fileTranscriptSuggestions, transcriptSourceRefPrefix } from "./sessionCapture.js";
@@ -53,6 +54,9 @@ function plural(count: number): string {
 
 /** Stop-hook mode: file the transcript, and block only on what this run filed. Silent on every other outcome. */
 async function reflectFromHook(options: ReflectCliOptions): Promise<void> {
+  if (hooksSkipped(process.env)) {
+    return;
+  }
   const envelope = await readHookEnvelope();
   if (envelope.stopHookActive === true) {
     return;

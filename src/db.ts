@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { snapshotOnOpen } from "./backup.js";
+import { ELIGIBILITY_HELD_EVENT } from "./eligibility.js";
 import { MEM_DB_MODE, MEM_HOME_MODE, restrictPermissions } from "./fileUtils.js";
 import { processIsAlive } from "./processAlive.js";
 
@@ -372,10 +373,13 @@ export function listAuditLogForFact(db: Database.Database, factId: string): Audi
   return listAuditLog(db, { factId });
 }
 
-/** A fact's most recent audit row that changed it, skipping `used` marks and refused-secret rows, which record no change -- what an `--undo` checks to name the action it would reverse. */
+const HOLD_ROW_EVENTS: ReadonlySet<string> = new Set(["capture_held_injection", ELIGIBILITY_HELD_EVENT]);
+
+/** A fact's most recent audit row that changed it, skipping `used` marks, refused-secret rows and hold rows (they record the gate's verdict on an action, not the action) -- what an `--undo` checks to name the action it would reverse. */
 export function lastStateChangingAuditRow(db: Database.Database, factId: string): AuditLogRow | undefined {
   return listAuditLogForFact(db, factId)
     .filter((row) => row.event !== "used" && !row.event.endsWith("_blocked_secret"))
+    .filter((row) => !HOLD_ROW_EVENTS.has(row.event))
     .at(-1);
 }
 

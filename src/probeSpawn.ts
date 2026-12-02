@@ -68,13 +68,13 @@ export function isSafeProbeToken(token: string): boolean {
 }
 
 /** The characters cmd.exe treats specially inside a quoted string (a quote closes it, `&|<>^` chain or redirect, `%` and `!` expand, a newline ends the command); a binary path or argument carrying one never reaches the shell. */
-const CMD_UNSAFE_CHARS = /["&|<>^%!\r\n]/u;
+export const CMD_UNSAFE_CHARS = /["&|<>^%!\r\n]/u;
 
 /** Error code of a probe refused before any process was started because the binary path or an argument could not be quoted safely for cmd.exe. */
 export const PROBE_REFUSED_ERROR_CODE = "EPROBEREFUSED";
 
 /** Whether `binPath` is a Windows command script, which only a shell can launch (`spawn` raises `EINVAL` on one). */
-function needsWindowsShell(binPath: string): boolean {
+export function needsWindowsShell(binPath: string): boolean {
   const extension = extname(binPath).toLowerCase();
   return process.platform === "win32" && (extension === ".cmd" || extension === ".bat");
 }

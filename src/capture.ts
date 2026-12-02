@@ -7,8 +7,10 @@ import type Database from "better-sqlite3";
 import { anchorPathWithinRoot, parseValidUntilDeadline } from "./anchors.js";
 import { parseStrictIsoTimestamp } from "./timeUtils.js";
 import { insertAuditLog, listAuditLogForFact, STAMPED_REF_DETAIL_MARKER, SUPERSEDED_AS_DUPLICATE_PREFIX } from "./db.js";
-import { injectionHoldFor, INJECTION_HOLD_EVENT, pointerForScreen } from "./injectionScreen.js";
+import { ELIGIBILITY_HELD_EVENT, eligibilityOf, holdReasons, restatementEligibility } from "./eligibility.js";
+import type { EligibilityFields } from "./eligibility.js";
 import { applyNarrowingForCapture } from "./narrowing.js";
+import { setStatusWithAudit } from "./transitions.js";
 import { resolveProjectIdentity } from "./projectIdentity.js";
 import { isBoundToRoot } from "./projectIdentity.js";
 import { resolveCaptureContext } from "./captureContext.js";
@@ -16,6 +18,7 @@ import {
   factsByTextHash,
   findReaffirmableFact,
   findReaffirmablePendingFacts,
+  getFactById,
   incrementSightings,
   insertScreenedFact as storageInsertFact,
   insertSource,
@@ -23,7 +26,6 @@ import {
   listSourcesForFact,
   normalizeFactText,
   reaffirmFact,
-  setFactStatus,
 } from "./storage.js";
 import type { RestatementUpdates } from "./storage.js";
 import { FACT_KINDS, FACT_SCOPES, factNounPhrase } from "./types.js";
@@ -1141,6 +1143,8 @@ export interface CaptureResult {
   readonly alreadyKnown?: boolean;
   /** True when the text matched a `pending` fact the injection screen held for its shape: `mem remember` neither promoted nor rewrote it, and `fact` is that row untouched. It waits in `mem review`. See {@link captureExplicit}. */
   readonly heldForReview?: boolean;
+  /** The holds the gate named when {@link heldForReview} is set, for the caller to show. */
+  readonly holdReason?: string;
 }
 
 function validateCommonInput(input: CaptureExplicitInput): { text: string; root: string } {
@@ -1343,6 +1347,19 @@ export function resolveScopeRepo(scope: FactScope, root: string): string | null 
   return scope === "project" ? resolveProjectIdentity(root) : null;
 }
 
+/** The row a restatement leaves behind, for the gate to judge before any write: the prior row with the restated fields laid over it. Context inherited from the prior row stays screened for every source; a restatement grants no approval, and a source change clears the approval the old source earned (R1). */
+function restatedCandidate(prior: Fact, updates: RestatementUpdates): EligibilityFields {
+  const sourceType = updates.sourceType ?? prior.source_type;
+  return {
+    ...prior,
+    why: updates.why ?? prior.why ?? null,
+    anchor: updates.anchor ?? prior.anchor,
+    source_ref: updates.sourceRef ?? prior.source_ref,
+    source_type: sourceType,
+    approval: sourceType === prior.source_type ? prior.approval : null,
+  };
+}
+
 /** Inserts a fact, its capture audit row, and (when given) its one source excerpt atomically -- all run inside a single `db.transaction()` (nesting `storageInsertFact`'s own transaction via savepoint, the same pattern exportImport.ts's `importFromJson` uses) so a crash partway through can never leave a fact with no audit entry, or a source row pointing at a fact that was rolled back. */
 function writeFact(
   db: Database.Database,
@@ -1382,6 +1399,59 @@ export function recordSighting(db: Database.Database, factId: string, raw: strin
   return true;
 }
 
+// Promotes a restatement the gate judged live: pending lands active; lag-held is reaffirmed in place.
+function promoteRestatedRow(
+  db: Database.Database,
+  row: Fact,
+  updates: RestatementUpdates,
+  changed: readonly string[],
+  duplicates: Fact[]
+): CaptureResult {
+  const pending = row.status === "pending";
+  const refreshed = reaffirmFact(db, row.id, new Date(), updates);
+  if (refreshed === undefined) {
+    throw new CaptureValidationError(`fact ${row.id} vanished while being reaffirmed`);
+  }
+  const refreshedFields = [
+    `captured_at and confidence refreshed at epoch ${refreshed.epoch}`,
+    ...(pending ? ["promoted from pending to active"] : []),
+    ...(row.source_type === "user" ? [] : [`source_type ${row.source_type} -> user`]),
+    ...changed,
+  ];
+  if (duplicates.length > 0) {
+    refreshedFields.push(`${duplicates.length} duplicate pending suggestion${duplicates.length === 1 ? "" : "s"} superseded`);
+  }
+  const detail = `restated ${factNounPhrase(refreshed.kind)} (scope=${refreshed.scope}); ${refreshedFields.join("; ")}`;
+  let promoted = refreshed;
+  if (pending) {
+    const landed = setStatusWithAudit(db, row.id, "active", "capture_reaffirmed_pending_promoted", detail);
+    const landedRow = getFactById(db, row.id);
+    if (landed !== "active" || landedRow === undefined) {
+      throw new CaptureValidationError(`fact ${row.id} did not land active after its restated candidate was judged live`);
+    }
+    promoted = landedRow;
+  } else {
+    insertAuditLog(db, { event: "capture_reaffirmed", factId: refreshed.id, detail });
+  }
+  // A lag-held primary reaffirmed in place takes the same supersede path as a pending one promoted here.
+  for (const duplicate of duplicates) {
+    setStatusWithAudit(
+      db,
+      duplicate.id,
+      "superseded",
+      "capture_reaffirmed_pending_duplicate_superseded",
+      `${SUPERSEDED_AS_DUPLICATE_PREFIX}${promoted.id}: duplicate pending suggestion of the same restated ` +
+        `sentence, superseded when the primary was ${pending ? "promoted" : "reaffirmed in place"} via explicit restatement.`
+    );
+  }
+  // A promoted row is an active user fact, so it narrows older preferences like a stored one.
+  const narrowedIds = applyNarrowingForCapture(db, promoted);
+  const narrowed = narrowedIds.length === 0 ? {} : { narrowedIds };
+  return pending
+    ? { fact: promoted, reaffirmed: true, promotedFromPending: true, supersededPendingDuplicateCount: duplicates.length, ...narrowed }
+    : { fact: promoted, reaffirmed: true, supersededPendingDuplicateCount: duplicates.length, ...narrowed };
+}
+
 /** Explicit capture: the user (or an agent on the user's behalf) said "remember X". Stored `active` immediately, `source_type: "user"` always (there is no parameter to override either — explicit capture is definitionally user-stated, maximal-trust input, design principle P1). */
 export function captureExplicit(db: Database.Database, input: CaptureExplicitInput): CaptureResult {
   const { text, root } = validateCommonInput(input);
@@ -1408,23 +1478,30 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refused.length > 0) {
         return refused;
       }
-      // Restating writes why, anchor or source ref onto a live row: an injection-shaped result holds an active or pinned row pending, with the audit row a held capture writes, and nothing else is written.
-      const restatedHold =
-        injectionHoldFor({ ...existing, why: restated.updates.why ?? existing.why, anchor: restated.updates.anchor ?? existing.anchor }) ??
-        injectionHoldFor({ text: "", kind: existing.kind, source_type: existing.source_type, anchor: pointerForScreen(restated.updates.sourceRef) ?? "" });
-      if (restatedHold !== null && (existing.status === "active" || existing.status === "pinned")) {
-        const held = setFactStatus(db, existing.id, "pending");
+      // Restatement = user-sourced row; source_ref screened alone, never approval-bearing (decision 171b3faa).
+      const lagHeld = !eligibilityOf(existing).live && restated.updates.sourceRef === undefined;
+      const judged: RestatementUpdates = lagHeld ? { ...restated.updates, sourceType: "user" } : restated.updates;
+      const candidate = restatementEligibility(existing, restatedCandidate(existing, judged));
+      if (!candidate.live && (existing.status === "active" || existing.status === "pinned")) {
+        const holdDetail = holdReasons(candidate.holds);
+        setStatusWithAudit(db, existing.id, "pending", ELIGIBILITY_HELD_EVENT, `held pending instead of ${existing.status}: ${holdDetail}`);
+        const held = getFactById(db, existing.id);
         if (held === undefined) {
           throw new CaptureValidationError(`fact ${existing.id} vanished while being held`);
         }
-        insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: held.id, detail: `held pending instead of ${existing.status}: ${restatedHold.reason}` });
-        return { fact: held, heldForReview: true };
+        return { fact: held, heldForReview: true, holdReason: holdDetail };
+      }
+      if (lagHeld && candidate.live) {
+        return promoteRestatedRow(db, existing, judged, restated.changed, findReaffirmablePendingFacts(db, newFact));
       }
       const refreshed = reaffirmFact(db, existing.id, new Date(), restated.updates);
       if (refreshed === undefined) {
         throw new CaptureValidationError(`fact ${existing.id} vanished while being reaffirmed`);
       }
-      const refreshedFields = [`captured_at and confidence refreshed at epoch ${refreshed.epoch}`, ...restated.changed];
+      const refreshedFields = [
+        `captured_at and confidence refreshed at epoch ${refreshed.epoch}`,
+        ...restated.changed,
+      ];
       insertAuditLog(db, {
         event: "capture_reaffirmed",
         factId: refreshed.id,
@@ -1437,7 +1514,8 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
     const [primary, ...duplicates] = findReaffirmablePendingFacts(db, newFact);
     if (primary !== undefined && isHeldByScreen(db, primary.id, { injectionShapedOnly: true })) {
       // The screen held this row for its shape, not only for its source: restating it is not a review of it. Nothing is written, and the caller says it waits in `mem review`.
-      return { fact: primary, heldForReview: true };
+      const eligibility = eligibilityOf(primary);
+      return { fact: primary, heldForReview: true, ...(eligibility.live ? {} : { holdReason: holdReasons(eligibility.holds) }) };
     }
     if (primary !== undefined) {
       const restated = restatementUpdates(newFact, primary);
@@ -1445,56 +1523,16 @@ export function captureExplicit(db: Database.Database, input: CaptureExplicitInp
       if (refused.length > 0) {
         return refused;
       }
-      // Promoting the pending row would make its restated why, anchor or source ref active: an injection-shaped result leaves it waiting in `mem review`, with nothing written.
-      if (
-        injectionHoldFor({ ...primary, why: restated.updates.why ?? primary.why, anchor: restated.updates.anchor ?? primary.anchor }) !== null ||
-        injectionHoldFor({ text: "", kind: primary.kind, source_type: primary.source_type, anchor: pointerForScreen(restated.updates.sourceRef) ?? "" }) !== null
-      ) {
-        return { fact: primary, heldForReview: true };
+      // Explicit capture is always source_type "user" (a promoted suggestion was filed as "derived" and would otherwise lose contradiction precedence to an older user fact). The gate judges that candidate before any write: a held candidate leaves the row waiting in `mem review`, untouched.
+      const promotion: RestatementUpdates = { ...restated.updates, sourceType: "user" };
+      const candidate = restatementEligibility(primary, restatedCandidate(primary, promotion));
+      if (!candidate.live) {
+        return { fact: primary, heldForReview: true, holdReason: holdReasons(candidate.holds) };
       }
-      // Explicit capture is always source_type "user"; a promoted suggestion was filed as "derived" and would otherwise lose contradiction precedence to an older user fact.
-      const refreshed = reaffirmFact(db, primary.id, new Date(), { ...restated.updates, sourceType: "user" });
-      if (refreshed === undefined) {
-        throw new CaptureValidationError(`fact ${primary.id} vanished while being reaffirmed`);
-      }
-      const promoted = setFactStatus(db, primary.id, "active");
-      if (promoted === undefined) {
-        throw new CaptureValidationError(`fact ${primary.id} vanished while being promoted from pending`);
-      }
-      for (const duplicate of duplicates) {
-        const superseded = setFactStatus(db, duplicate.id, "superseded");
-        if (superseded === undefined) {
-          throw new CaptureValidationError(`fact ${duplicate.id} vanished while being superseded as a duplicate pending suggestion`);
-        }
-        insertAuditLog(db, {
-          event: "capture_reaffirmed_pending_duplicate_superseded",
-          factId: duplicate.id,
-          detail:
-            `${SUPERSEDED_AS_DUPLICATE_PREFIX}${promoted.id}: duplicate pending suggestion of the same restated ` +
-            "sentence, superseded when the primary was promoted via explicit restatement.",
-        });
-      }
-      const refreshedFields = [`captured_at and confidence refreshed at epoch ${refreshed.epoch}`, "promoted from pending to active", ...(primary.source_type === "user" ? [] : [`source_type ${primary.source_type} -> user`]), ...restated.changed];
-      if (duplicates.length > 0) {
-        refreshedFields.push(`${duplicates.length} duplicate pending suggestion${duplicates.length === 1 ? "" : "s"} superseded`);
-      }
-      insertAuditLog(db, {
-        event: "capture_reaffirmed_pending_promoted",
-        factId: promoted.id,
-        detail: `restated ${factNounPhrase(promoted.kind)} (scope=${promoted.scope}); ${refreshedFields.join("; ")}`,
-      });
-      // The promoted row is now an active user fact like a freshly stored one, so it narrows older preferences too, inside this transaction.
-      const narrowedByPromotion = applyNarrowingForCapture(db, promoted);
-      return {
-        fact: promoted,
-        reaffirmed: true,
-        promotedFromPending: true,
-        supersededPendingDuplicateCount: duplicates.length,
-        ...(narrowedByPromotion.length === 0 ? {} : { narrowedIds: narrowedByPromotion }),
-      };
+      return promoteRestatedRow(db, primary, promotion, restated.changed, duplicates);
     }
 
-    const stored = writeFact(db, newFact, "capture_explicit", (f) => `stored active ${factNounPhrase(f.kind)} (scope=${f.scope})`);
+    const stored = writeFact(db, newFact, "capture_explicit", (f) => `stored ${f.status} ${factNounPhrase(f.kind)} (scope=${f.scope})`);
     // An older unkeyed preference this one narrows is held contested in the same transaction; see src/narrowing.ts.
     const narrowedIds = applyNarrowingForCapture(db, stored);
     return narrowedIds.length === 0 ? { fact: stored } : { fact: stored, narrowedIds };

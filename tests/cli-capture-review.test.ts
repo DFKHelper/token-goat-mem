@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractRememberedId, extractSuggestedId, runCli } from "./support/cli.js";
 import { writeCheckout } from "./support/gitCheckout.js";
-import { openDb, resolveDbPath } from "../src/db.js";
-import { insertFact, openStorage } from "../src/storage.js";
+import { listAuditLogForFact, resolveDbPath } from "../src/db.js";
+import { getFactById, insertFact, openStorage } from "../src/storage.js";
 import { captureSuggested } from "../src/capture.js";
 
 
@@ -23,7 +23,87 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
+/** Two user facts on package-manager that tie on precedence, so they contest. Returns their ids. */
+function seedTiedUserPair(): readonly [string, string] {
+  const db = openStorage(resolveDbPath());
+  try {
+    const tiedTimestamp = "2026-01-01T00:00:00.000Z";
+    const idA = insertFact(db, { text: "uses pnpm", kind: "preference", subject: "package-manager", value: "pnpm", scope: "global", source_type: "user", status: "active", captured_at: tiedTimestamp, confidence: 1 }).id;
+    const idB = insertFact(db, { text: "uses npm", kind: "preference", subject: "package-manager", value: "npm", scope: "global", source_type: "user", status: "active", captured_at: tiedTimestamp, confidence: 1 }).id;
+    return [idA, idB];
+  } finally {
+    db.close();
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────── happy path ───────────────────────────────────────────────────────────────────────────
+
+describe("a held row never names itself as the live counterpart or wins forget --by (bugs 1-2, eligibility gate)", () => {
+  /** A legacy derived preference: stored active, yet held by the eligibility gate. */
+  function seedHeldLegacyPreference(text: string): string {
+    const db = openStorage(resolveDbPath());
+    try {
+      const id = insertFact(db, { text, kind: "preference", scope: "global", source_type: "derived", status: "active", captured_at: "2026-03-01T00:00:00.000Z", confidence: 0.6 }).id;
+      db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(id);
+      return id;
+    } finally {
+      db.close();
+    }
+  }
+
+  it("forget --by refuses a held winner whose stored status is still active", async () => {
+    const live = extractRememberedId(await runCli(["remember", "Deploys happen on Thursdays", "--kind", "fact", "--scope", "global"]));
+    const held = seedHeldLegacyPreference("Deploys happen on Fridays");
+
+    const refused = await runCli(["forget", live, "--by", held]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain(`fact ${held} is held`);
+    expect(storedRow(live).status).toBe("active");
+  });
+
+  it("the pending review hint never names a held row as the live counterpart", async () => {
+    const held = seedHeldLegacyPreference("Deploys happen on Fridays");
+    const suggested = await runCli(["suggest", "Deploys happen on Mondays", "--kind", "correction"]);
+    expect(suggested.exitCode).toBe(0);
+    const pendingId = extractSuggestedId(suggested);
+
+    const review = await runCli(["review", "--section", "pending"]);
+    expect(review.exitCode).toBe(0);
+    expect(review.stdout).toContain(pendingId);
+    expect(review.stdout).not.toContain(`may contradict ${held}`);
+  });
+
+  it("the pending review hint still names a live counterpart", async () => {
+    const live = extractRememberedId(await runCli(["remember", "Deploys happen on Thursdays", "--kind", "fact", "--scope", "global"]));
+    expect((await runCli(["suggest", "Deploys happen on Mondays", "--kind", "correction"])).exitCode).toBe(0);
+
+    const review = await runCli(["review", "--section", "pending"]);
+    expect(review.stdout).toContain(`may contradict ${live}`);
+  });
+});
+
+describe("a legacy active derived preference reads as held in list, show and pin (bug 5b, R6)", () => {
+  it("list and show print pending, and pin refuses it without an approval", async () => {
+    const db = openStorage(resolveDbPath());
+    const id = insertFact(db, { text: "Deploys happen on Fridays", kind: "preference", scope: "global", source_type: "derived", status: "active", captured_at: "2026-03-01T00:00:00.000Z", confidence: 0.6 }).id;
+    // A legacy row: stored active, written before the insert gate held derived preferences.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(id);
+    db.close();
+
+    const listed = await runCli(["list"]);
+    expect(listed.stdout).toContain(`${id}  [preference/pending`);
+    expect(listed.stdout).not.toContain(`${id}  [preference/active`);
+
+    const shown = await runCli(["show", id]);
+    expect(shown.stdout).toContain("status: pending");
+    expect(shown.stdout).not.toContain("status: active");
+
+    const pinned = await runCli(["pin", id]);
+    expect(pinned.exitCode).not.toBe(0);
+    expect(pinned.stderr).toContain("is held");
+    expect(pinned.stderr).toContain("needs a user source");
+  });
+});
 
 describe("regression: remember that promotes a pending suggestion", () => {
   it("recalls the newer user statement over an older user fact for the same subject", async () => {
@@ -265,34 +345,8 @@ describe("mem CLI happy path", () => {
 
 describe("contradiction handling surfaced through the CLI (contradiction.ts, P4)", () => {
   it("two active facts, same subject+scope, conflicting value, tied precedence -> contested: withheld from ground truth, visible in `mem review`, excluded from --hint-format, never silently resolved", async () => {
-    const first = await runCli([
-      "remember",
-      "uses pnpm",
-      "--kind",
-      "preference",
-      "--subject",
-      "package-manager",
-      "--value",
-      "pnpm",
-    ]);
-    const idA = extractRememberedId(first);
-    const second = await runCli([
-      "remember",
-      "uses npm",
-      "--kind",
-      "preference",
-      "--subject",
-      "package-manager",
-      "--value",
-      "npm",
-    ]);
-    const idB = extractRememberedId(second);
-
-    // Both facts came from explicit `remember` (source_type=user, tied provenance). Force their captured_at to be byte-identical so precedence is genuinely tied (P4's "same recency/provenance" contested case) rather than depending on which of two rapid-fire CLI calls happened to land in an earlier millisecond -- that would make the test's outcome nondeterministic.
-    const db = openDb(resolveDbPath());
-    const tiedTimestamp = "2026-01-01T00:00:00.000Z";
-    db.prepare("UPDATE facts SET captured_at = ? WHERE id IN (?, ?)").run(tiedTimestamp, idA, idB);
-    db.close();
+    // Identical captured_at and provenance: precedence is genuinely tied, so the pair contests (P4).
+    const [idA, idB] = seedTiedUserPair();
 
     const review = await runCli(["review"]);
     expect(review.exitCode).toBe(0);
@@ -1011,21 +1065,9 @@ describe("capture confirmations never print a doubled noun (regression: `remembe
 // ─────────────────────────────────────────────────────────────────────────── regression: withheld statuses are a trapdoor, not a one-way door ───────────────────────────────────────────────────────────────────────────
 
 describe("regression: `contested` is escapable (it used to be excluded from the only pass that could clear it)", () => {
-  /** Seeds two facts that genuinely tie on precedence (same subject+scope, different value, identical `captured_at`, identical provenance), which is the exact shape P4 resolves to `contested` rather than picking a winner. Returns their ids in insertion order. */
-  async function seedTiedPair(): Promise<readonly [string, string]> {
-    const first = await runCli(["remember", "uses pnpm", "--kind", "preference", "--subject", "package-manager", "--value", "pnpm"]);
-    const idA = extractRememberedId(first);
-    const second = await runCli(["remember", "uses npm", "--kind", "preference", "--subject", "package-manager", "--value", "npm"]);
-    const idB = extractRememberedId(second);
-
-    const db = openDb(resolveDbPath());
-    db.prepare("UPDATE facts SET captured_at = ? WHERE id IN (?, ?)").run("2026-01-01T00:00:00.000Z", idA, idB);
-    db.close();
-    return [idA, idB];
-  }
 
   it("reinstates a stranded contested fact on the next gc once its rival is forgotten", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
 
     // Persist the contested status. Before the fix this was the trapdoor: detection queried only active/pinned, so nothing that ran afterwards could ever see -- let alone clear -- the status this very pass had just written.
     await runCli(["epoch", "--gc"]);
@@ -1042,7 +1084,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("still surfaces a persisted-contested fact in `mem review`, which used to query only active/pinned", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["epoch", "--gc"]);
 
     const review = await runCli(["review"]);
@@ -1053,7 +1095,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --promote` resolves a contested group in one fact's favor and supersedes its rivals", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["epoch", "--gc"]);
 
     const promoted = await runCli(["review", "--promote", idA]);
@@ -1067,7 +1109,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --promote` restores a formerly-pinned contested fact to pinned, not active", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["pin", idA]);
     await runCli(["epoch", "--gc"]);
     expect((await runCli(["show", idA])).stdout).toContain("status: contested");
@@ -1078,7 +1120,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --reject` on one side reinstates the survivor immediately, without waiting for a gc", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["epoch", "--gc"]);
 
     const rejected = await runCli(["review", "--reject", idB]);
@@ -1088,7 +1130,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`mem forget` on one side of a contested pair reinstates the rival immediately, the same as `review --reject`", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["epoch", "--gc"]);
     expect((await runCli(["show", idA])).stdout).toContain("status: contested");
 
@@ -1100,7 +1142,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --undo` of a contested rejection re-contests the rival too, instead of leaving both sides active", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["epoch", "--gc"]);
 
     await runCli(["review", "--reject", idB]);
@@ -1114,7 +1156,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --undo` of a rejected contested fact that was pinned before it was contested restores the pin once its rival is gone", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
     await runCli(["pin", idA]);
     await runCli(["epoch", "--gc"]);
     expect((await runCli(["show", idA])).stdout).toContain("status: contested");
@@ -1128,7 +1170,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --promote` resolves a tied pair `mem review` already shows as contested, before any `epoch --gc` persists the status", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
 
     // Deliberately no `epoch --gc` here: both facts are still persisted `active`. `mem review` derives its contested bucket live and already lists this pair -- confirmed by the sibling test above ("...report contested contradiction... withheld from ground truth") -- so `--promote` must accept the same fact `mem review` just told the user to resolve, not refuse it as "status=active".
     expect((await runCli(["show", idA])).stdout).toContain("status: active");
@@ -1141,7 +1183,7 @@ describe("regression: `contested` is escapable (it used to be excluded from the 
   });
 
   it("`review --reject` resolves a tied pair `mem review` already shows as contested, before any `epoch --gc` persists the status", async () => {
-    const [idA, idB] = await seedTiedPair();
+    const [idA, idB] = seedTiedUserPair();
 
     const rejected = await runCli(["review", "--reject", idB]);
     expect(rejected.exitCode).toBe(0);
@@ -1176,6 +1218,59 @@ describe("regression: `mem pin` refuses every withheld status instead of launder
     expect(result.stderr).toContain("is superseded, not active");
     expect(result.stderr).toContain("re-capture it with `mem remember`");
     expect((await runCli(["show", id])).stdout).toContain("status: superseded");
+  });
+
+  it("refuses to pin a legacy active derived preference the gate holds (bug 5b), and leaves its status unchanged", async () => {
+    const db = openStorage(resolveDbPath());
+    const fact = insertFact(db, { kind: "preference", text: "Prefer short branch names over long ones.", scope: "global", source_type: "derived", status: "active", captured_at: "2026-01-01T00:00:00.000Z", confidence: 1 });
+    // insertFact now holds a derived preference at insert, so the legacy row is written active directly.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(fact.id);
+    db.close();
+
+    const result = await runCli(["pin", fact.id]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("is held");
+    expect(result.stderr).toContain("needs a user source");
+    // show prints the effective status (R6); the stored row is still active.
+    expect((await runCli(["show", fact.id])).stdout).toContain("status: pending");
+    const stored = openStorage(resolveDbPath());
+    try {
+      expect((stored.prepare("SELECT status FROM facts WHERE id = ?").get(fact.id) as { status: string }).status).toBe("active");
+    } finally {
+      stored.close();
+    }
+  });
+
+  it("pins a derived preference once a human approves it in review", async () => {
+    const db = openStorage(resolveDbPath());
+    const fact = insertFact(db, { kind: "preference", text: "Prefer short branch names over long ones.", scope: "global", source_type: "derived", status: "active", captured_at: "2026-01-01T00:00:00.000Z", confidence: 1 });
+    db.close();
+
+    expect((await runCli(["review", "--promote", fact.id])).exitCode).toBe(0);
+    expect((await runCli(["pin", fact.id])).exitCode).toBe(0);
+    expect((await runCli(["show", fact.id])).stdout).toContain("status: pinned");
+  });
+
+  it("refuses forget --by a held replacement, and both rows keep their status", async () => {
+    const db = openStorage(resolveDbPath());
+    const held = insertFact(db, { kind: "preference", text: "Prefer tabs over spaces in new files.", scope: "global", source_type: "derived", status: "active", captured_at: "2026-01-01T00:00:00.000Z", confidence: 1 });
+    // A legacy row: stored active before the insert gate held derived preferences.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(held.id);
+    const old = insertFact(db, { kind: "fact", text: "The release branch is named legacy.", scope: "global", source_type: "user", status: "active", captured_at: "2026-01-01T00:00:00.000Z", confidence: 1 });
+    db.close();
+
+    const result = await runCli(["forget", old.id, "--by", held.id]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("is held");
+    expect(result.stderr).toContain("needs a user source");
+    expect((await runCli(["show", old.id])).stdout).toContain("status: active");
+    expect((await runCli(["show", held.id])).stdout).toContain("status: pending");
+    const stored = openStorage(resolveDbPath());
+    try {
+      expect((stored.prepare("SELECT status FROM facts WHERE id = ?").get(held.id) as { status: string }).status).toBe("active");
+    } finally {
+      stored.close();
+    }
   });
 
   it("still pins an active fact, and re-pinning an already-pinned fact stays a success", async () => {
@@ -1458,5 +1553,93 @@ describe("review pending bucket order", () => {
     const zulu = review.stdout.indexOf("zulu pending fact");
     expect(alpha).toBeGreaterThanOrEqual(0);
     expect(alpha).toBeLessThan(zulu);
+  });
+});
+
+/** Writes the `contested` status a gc pass would persist, so the test does not need gc to run first. */
+function markContested(idA: string, idB: string): void {
+  const db = openStorage(resolveDbPath());
+  try {
+    db.prepare("UPDATE facts SET status = 'contested' WHERE id IN (?, ?)").run(idA, idB);
+  } finally {
+    db.close();
+  }
+}
+
+/** A fact's stored status and its audit rows, oldest first, read through the storage API. */
+function storedRow(id: string): { readonly status: string | undefined; readonly audit: ReturnType<typeof listAuditLogForFact> } {
+  const db = openStorage(resolveDbPath());
+  try {
+    return { status: getFactById(db, id)?.status, audit: listAuditLogForFact(db, id) };
+  } finally {
+    db.close();
+  }
+}
+
+describe("epoch --gc and forget reconcile through the CLI (audit causes gc and forget)", () => {
+  it("forgetting a contested row returns its rival to active, audited with cause forget", async () => {
+    const [idA, idB] = seedTiedUserPair();
+    markContested(idA, idB);
+
+    expect((await runCli(["forget", idB])).exitCode).toBe(0);
+
+    expect(storedRow(idB).status).toBe("superseded");
+    expect(storedRow(idA).status).toBe("active");
+    expect(storedRow(idA).audit.some((row) => row.event === "contradiction_resolved" && row.detail.includes("(cause: forget)"))).toBe(true);
+  });
+
+  it("forgetting the active winner does not revive its persisted superseded rival (superseded stays retired)", async () => {
+    const older = extractRememberedId(await runCli(["remember", "we use pnpm", "--kind", "preference", "--subject", "package-manager", "--value", "pnpm", "--scope", "global"]));
+    const newer = extractRememberedId(await runCli(["remember", "we use npm", "--kind", "preference", "--subject", "package-manager", "--value", "npm", "--scope", "global"]));
+    expect((await runCli(["epoch", "--gc"])).exitCode).toBe(0);
+    expect(storedRow(older).status).toBe("superseded");
+    expect(storedRow(newer).status).toBe("active");
+
+    expect((await runCli(["forget", newer])).exitCode).toBe(0);
+
+    expect(storedRow(older).status).toBe("superseded");
+    expect(storedRow(newer).status).toBe("superseded");
+  });
+
+  it("epoch --gc demotes a stored-active derived preference the gate holds, and audits the hold", async () => {
+    const db = openStorage(resolveDbPath());
+    const id = insertFact(db, { text: "Deploys happen on Fridays", kind: "preference", scope: "global", source_type: "derived", status: "active", captured_at: new Date().toISOString(), confidence: 0.6 }).id;
+    // A legacy row: stored active before the insert gate held derived preferences; no public path writes it now.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(id);
+    db.close();
+    const auditBefore = storedRow(id).audit.length;
+    expect(storedRow(id).status).toBe("active");
+
+    expect((await runCli(["epoch", "--gc"])).exitCode).toBe(0);
+
+    expect(storedRow(id).status).toBe("pending");
+    expect(storedRow(id).audit.slice(auditBefore).map((row) => row.event)).toContain("eligibility_held");
+  });
+});
+
+describe("review rejects a legacy active row the gate holds, and refuses a live active one", () => {
+  it("rejects a stored-active derived preference the gate holds, superseding it with a review_reject audit row", async () => {
+    const db = openStorage(resolveDbPath());
+    const id = insertFact(db, { text: "Deploys happen on Fridays", kind: "preference", scope: "global", source_type: "derived", status: "active", captured_at: "2026-03-01T00:00:00.000Z", confidence: 0.6 }).id;
+    // A legacy row: stored active, written before the insert gate held derived preferences.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(id);
+    db.close();
+
+    const rejected = await runCli(["review", "--reject", id]);
+
+    expect(rejected.exitCode).toBe(0);
+    expect(storedRow(id).status).toBe("superseded");
+    expect(storedRow(id).audit.map((row) => row.event)).toContain("review_reject");
+  });
+
+  it("still refuses to reject a live active fact, so the held-row allowance does not reach every active row", async () => {
+    const remembered = await runCli(["remember", "reject refuses this live fact", "--kind", "fact"]);
+    const id = extractRememberedId(remembered);
+
+    const result = await runCli(["review", "--reject", id]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(`fact ${id} is not pending or contested (status=active)`);
+    expect(storedRow(id).status).toBe("active");
   });
 });

@@ -1,57 +1,41 @@
-/** The status transitions a human drives through `mem review` (promote, reject, undo a rejection), and the two primitives every other status-changing command shares with them: the transactional status-plus-audit write, and the contradiction reconciliation pass `mem epoch --gc` and `mem forget` also run. Kept out of cli.ts so the command layer only parses flags and prints. */
+/** The status transitions a human drives through `mem review` (promote, reject, undo a rejection). Every status write goes through the transition gate in src/transitions.ts; this module adds the review decisions and the narrowing-hold release that `mem epoch --gc` and `mem forget` run before the contradiction reconcile. Kept out of cli.ts so the command layer only parses flags and prints. */
 import type Database from "better-sqlite3";
 
 import { resolveIdArgOrThrow, UsageError } from "./cliRuntime.js";
-import { detectContradictions, type FactStatusUpdate } from "./contradiction.js";
-import { insertAuditLog, lastStateChangingAuditRow, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
+import { detectContradictions } from "./contradiction.js";
+import { lastStateChangingAuditRow, SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
+import { eligibilityOf, isLagHeld } from "./eligibility.js";
+import type { Hold } from "./eligibility.js";
 import { releaseLapsedHolds } from "./narrowing.js";
-import { holderStillRecalled } from "./retrieval.js";
-import { listFacts, reinstatementStatus, setFactStatus, updateFact } from "./storage.js";
-import type { FactStatus } from "./types.js";
-
-/** Flips a fact's status and writes its audit-log row inside a single transaction, so a crash between the two never leaves a persisted status change with no audit trail (the crash-window class commit bb38b1e closed for remember/suggest/edit/forget/pin/promote/reject). All status- changing commands (and the retention pass's per-contradiction resolution) funnel through here. */
-export function setStatusWithAudit(
-  db: Database.Database,
-  factId: string,
-  nextStatus: FactStatus,
-  event: string,
-  detail: string,
-  options: { readonly priorStatus?: FactStatus | null } = {}
-): void {
-  const tx = db.transaction((): void => {
-    setFactStatus(db, factId, nextStatus, options);
-    insertAuditLog(db, { event, factId, detail });
-  });
-  // BEGIN IMMEDIATE: `setFactStatus` reads the current status and epoch before writing, and once this outer transaction is open it degrades to a savepoint -- so the outer variant is what decides whether the read-then-write pair survives a concurrent writer under WAL. See storage.insertFact for the SQLITE_BUSY_SNAPSHOT rationale.
-  tx.immediate();
-}
+import { wouldRecallSurface } from "./retrieval.js";
+import { reconcileContradictions, setStatusWithAudit } from "./transitions.js";
+import { approveFact, getFactById, listFacts, updateFact } from "./storage.js";
+import type { Fact, FactStatus } from "./types.js";
 
 /** Statuses `mem review --promote/--reject` can act on. Both are review-resolvable *withheld* states -- a fact recall refuses to surface until a human decides -- which is the whole population the review loop exists to drain. */
 export const REVIEW_RESOLVABLE_STATUSES: readonly FactStatus[] = ["pending", "contested"];
 
-/** Releases every stored narrowing hold whose holder no longer counts or no longer reverses the held rule (`releaseLapsedHolds`), judging the holder by the same recall rule the read path uses (`holderStillRecalled`). Run by every writer that can change a holder -- forget, edit and edit-undo, consolidate --apply, and the contradiction reconciliation below (so also review and `mem epoch --gc`). Returns the ids released. */
+/** Releases every stored narrowing hold whose holder no longer counts or no longer reverses the held rule (`releaseLapsedHolds`), judging the holder by the same recall rule the read path uses (`wouldRecallSurface`). Run by every writer that can change a holder -- forget, edit and edit-undo, consolidate --apply, and before every contradiction reconcile (so also review and `mem epoch --gc`). Returns the ids released. */
 export function releaseStaleNarrowingHolds(db: Database.Database): string[] {
-  return releaseLapsedHolds(db, (holder) => holderStillRecalled(holder, holder.scopeRoot ?? process.cwd()));
+  return releaseLapsedHolds(db, (holder) => wouldRecallSurface(holder, holder.scopeRoot ?? process.cwd()));
 }
 
-/** Re-runs deterministic contradiction detection over the full detection pool and persists every transition it produces, including reinstatements of facts no longer contested. Shared by `mem epoch --gc` and by review's contested resolution so both agree, by construction, on which facts are still contested -- the divergence that let a `contested` status outlive the contradiction that caused it. */
-export function reconcileContradictions(db: Database.Database, event: string): readonly FactStatusUpdate[] {
-  releaseStaleNarrowingHolds(db);
-  const pool = listFacts(db, { status: ["active", "pinned", "contested"] });
-  const { updates } = detectContradictions(pool);
-  for (const update of updates) {
-    // A lift to active or pinned never clears a row the injection screen still holds, whatever its previous status; a transition into contested or superseded passes through.
-    const nextStatus = reinstatementStatus(db, update.factId, update.nextStatus);
-    const detail = nextStatus === update.nextStatus ? update.reason : `held ${nextStatus} by the injection screen instead of ${update.nextStatus}`;
-    setStatusWithAudit(db, update.factId, nextStatus, event, detail);
-  }
-  return updates;
-}
-
-/** The outcome of a promotion: the resolved id, plus a caveat when the promoted fact cannot be contradicted. */
+/** The outcome of a promotion: the resolved id, the status the row landed in, the holds keeping it from going live, and a caveat when the promoted fact cannot be contradicted. */
 export interface PromotionOutcome {
   readonly id: string;
+  readonly landed: FactStatus;
+  readonly holds: readonly Hold[];
   readonly note?: string;
+}
+
+/** The promoted row as the transaction leaves it: the status it holds and the holds keeping it from going live. */
+function settledPromotion(db: Database.Database, fact: Fact, options: { readonly isContested: boolean }): { fact: Fact; isContested: boolean; landed: FactStatus; holds: readonly Hold[] } {
+  const written = getFactById(db, fact.id);
+  if (written === undefined) {
+    throw new UsageError(`no such fact: ${fact.id}`);
+  }
+  const eligibility = eligibilityOf(written);
+  return { fact, isContested: options.isContested, landed: written.status, holds: eligibility.live ? [] : eligibility.holds };
 }
 
 /** The contradiction key `mem review --promote --subject --value` gives a pending fact as it activates it; the caller has already validated and screened both fields. */
@@ -85,7 +69,7 @@ export function promotePending(db: Database.Database, id: string, reason?: strin
       (group) => group.resolution === "contested" && group.factIds.includes(fact.id)
     );
     const isContested = fact.status === "contested" || liveContestedGroup !== undefined;
-    if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested) {
+    if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested && !isLagHeld(fact)) {
       throw new UsageError(
         `fact ${fact.id} is not pending or contested (status=${fact.status}) -- only withheld facts can be promoted`
       );
@@ -100,6 +84,7 @@ export function promotePending(db: Database.Database, id: string, reason?: strin
           ? detectionPool.filter((other) => other.id !== fact.id && liveContestedGroup.factIds.includes(other.id))
           : [];
       const restored: FactStatus = fact.prior_status === "pinned" ? "pinned" : "active";
+      approveFact(db, fact.id, "review");
       setStatusWithAudit(
         db,
         fact.id,
@@ -119,28 +104,32 @@ export function promotePending(db: Database.Database, id: string, reason?: strin
           )
         );
       }
-      return { fact, isContested };
+      return settledPromotion(db, fact, { isContested });
     }
+    const promoted = fact.status === "pinned" ? "pinned" : "active";
     if (key === undefined) {
-      setStatusWithAudit(db, fact.id, "active", "review_promote", withReason("promoted pending fact to active via explicit review", reason));
+      approveFact(db, fact.id, "review");
+      setStatusWithAudit(db, fact.id, promoted, "review_promote", withReason(`promoted pending fact to ${promoted} via explicit review`, reason));
     } else {
       // Keying, activation, and the contradiction pass the new key makes the fact eligible for commit together, so no reader sees it keyed but pending or active but unreconciled.
       const keyed = updateFact(db, fact.id, key);
       if (keyed === undefined) {
         throw new UsageError(`no such fact: ${fact.id}`);
       }
-      setStatusWithAudit(db, fact.id, "active", "review_promote", withReason(`promoted pending fact to active via explicit review; keyed ${keyed.subject ?? ""}=${keyed.value ?? ""}`, reason));
-      reconcileContradictions(db, "review_promote");
+      approveFact(db, fact.id, "review");
+      setStatusWithAudit(db, fact.id, promoted, "review_promote", withReason(`promoted pending fact to ${promoted} via explicit review; keyed ${keyed.subject ?? ""}=${keyed.value ?? ""}`, reason));
+      releaseStaleNarrowingHolds(db);
+      reconcileContradictions(db, "review");
     }
-    return { fact, isContested };
+    return settledPromotion(db, fact, { isContested });
   }).immediate();
-  const { fact } = decision;
+  const { fact, landed, holds } = decision;
   if (decision.isContested) {
     // A contested fact is keyed by construction -- it only reached a contradiction group by having a subject -- so the unkeyed caveat below cannot apply to this branch.
-    return { id: fact.id };
+    return { id: fact.id, landed, holds };
   }
   const unkeyed = key === undefined && (fact.subject === null || fact.subject === undefined);
-  return { id: fact.id, ...(unkeyed ? { note: unkeyedPromotionNote(fact.id) } : {}) };
+  return { id: fact.id, landed, holds, ...(unkeyed ? { note: unkeyedPromotionNote(fact.id) } : {}) };
 }
 
 /** `mem review --reject <id>`: discard a withheld fact (soft-delete, kept for audit). Rejecting one side of a contested group can leave the group unambiguous, so the reconciliation pass runs afterwards to reinstate any survivor that is no longer contested -- otherwise the survivor would stay withheld with nothing left to contest it until the next `mem epoch --gc`. */
@@ -152,7 +141,7 @@ export function rejectPending(db: Database.Database, id: string, reason?: string
   const isContested =
     fact.status === "contested" ||
     groups.some((group) => group.resolution === "contested" && group.factIds.includes(fact.id));
-  if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested) {
+  if (!REVIEW_RESOLVABLE_STATUSES.includes(fact.status) && !isContested && !isLagHeld(fact)) {
     throw new UsageError(
       `fact ${fact.id} is not pending or contested (status=${fact.status}) -- only withheld facts can be rejected`
     );
@@ -164,8 +153,9 @@ export function rejectPending(db: Database.Database, id: string, reason?: string
     "review_reject",
     withReason(`rejected ${fact.status} fact (was status=${fact.status} prior_status=${fact.prior_status ?? "none"}) (superseded) via explicit review`, reason)
   );
+  releaseStaleNarrowingHolds(db);
   if (isContested) {
-    reconcileContradictions(db, "review_reject");
+    reconcileContradictions(db, "review");
   }
   return fact.id;
 }
@@ -201,7 +191,8 @@ export function undoReject(db: Database.Database, id: string, reason?: string): 
     restoredPrior !== undefined ? { priorStatus: restoredPrior } : {}
   );
   if (restored === "contested") {
-    reconcileContradictions(db, "review_undo");
+    releaseStaleNarrowingHolds(db);
+    reconcileContradictions(db, "undo");
   }
   return fact.id;
 }

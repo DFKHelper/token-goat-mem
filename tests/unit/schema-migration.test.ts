@@ -332,7 +332,7 @@ describe("migration step 7: held_by, codified_by and capture context", () => {
 
     const reopened = openStorage(path);
     try {
-      expect(reopened.pragma("user_version", { simple: true })).toBe(7);
+      expect(reopened.pragma("user_version", { simple: true })).toBe(9);
       for (const column of STEP_7_COLUMNS) {
         expect(columnsOf(reopened, "facts")).toContain(column);
       }
@@ -351,12 +351,32 @@ describe("migration step 7: held_by, codified_by and capture context", () => {
   });
 });
 
+describe("migration step 8: facts.approval", () => {
+  it("takes a store at user_version 7 to 8 and leaves an existing row's approval NULL (no backfill)", () => {
+    const { db, path } = freshStore();
+    const row = insertFact(db, { text: "an invented older note", kind: "fact", scope: "global", source_type: "user" });
+    db.exec("ALTER TABLE facts DROP COLUMN approval");
+    db.pragma("user_version = 7");
+    db.close();
+
+    const reopened = openStorage(path);
+    try {
+      expect(reopened.pragma("user_version", { simple: true })).toBe(9);
+      expect(columnsOf(reopened, "facts")).toContain("approval");
+      expect(getFactById(reopened, row.id)?.approval).toBeNull();
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
 /** The enum values frozen into every database ever created by mem. `ALTER TABLE` cannot amend a CHECK constraint, so widening any of these in the schema reaches new databases only; existing ones keep rejecting the new value with `CHECK constraint failed`. Adding a value therefore requires a table rebuild (create, copy, drop, rename) in `ensureStorageSchema`, and this list moves only once that rebuild exists. */
 const FROZEN_ENUMS: Readonly<Record<string, readonly string[]>> = {
   kind: ["preference", "decision", "fact", "correction"],
   scope: ["global", "project", "path"],
   source_type: ["user", "derived"],
   status: ["active", "pending", "superseded", "contested", "pinned"],
+  approval: ["review", "import"],
 };
 
 describe("CHECK constraints are frozen once a database exists", () => {

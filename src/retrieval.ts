@@ -6,7 +6,8 @@ import { evaluateAnchor, isExistingDirectory, setUnverifiedReason, type AnchorCa
 import { budgetNow } from "./budgetClock.js";
 import { armBudgetTimer } from "./budgetTimer.js";
 import { screenForSecrets } from "./capture.js";
-import { releaseLapsedHoldsIn, resolveContradictions, scopeShadowedIds } from "./contradiction.js";
+import { isUnapprovedDerived, releaseLapsedHoldsIn, resolveContradictions, scopeShadowedIds } from "./contradiction.js";
+import { liveStatusFor } from "./eligibility.js";
 import { isInsideOrEqual, normalizePath } from "./pathUtils.js";
 import { identityMatches, isBoundToRoot } from "./projectIdentity.js";
 import { ageInDays } from "./timeUtils.js";
@@ -73,6 +74,8 @@ export interface RetrievalOptions {
   readonly entityOverlap?: ReadonlyMap<string, number>;
   /** How strongly each fact is connected, by shared terms, to the facts {@link entityOverlap} finds -- `factgraph.getGraphScoresForQuery`'s seeded, IDF-damped propagation over the `fact_terms` co-occurrence graph, fused as a fourth RRF rank list. Where {@link entityOverlap} answers "does the query name this fact", this answers "is this fact strongly connected to what the query names, even though the query never says so" -- a fact reached only through a shared term, never through the identifier itself, surfaces here and nowhere else. A vote, never an override, for the same reason as {@link entityOverlap}: it joins fusion rather than replacing anything, so it cannot displace a fact that actually matches the rest of the query. Passed in rather than read here for the same reason as {@link usefulness}: this module ranks and gates, it does not open databases or walk graphs -- see ARCHITECTURE.md's one-way dependency rule, which this field exists specifically not to violate. */
   readonly graphScores?: ReadonlyMap<string, number>;
+  /** Ids the injection screen still holds; a lapsed hold on one stays pending, never reinstated as active. */
+  readonly screenHeldIds: ReadonlySet<string>;
 }
 
 export interface RetrievedFact {
@@ -594,7 +597,7 @@ export function isDecayedBelowGroundTruth(fact: Fact, now: Date): boolean {
   return fact.kind === "preference" && fact.status !== "pinned" && decayedConfidence(fact, now) < GROUND_TRUTH_CONFIDENCE_FLOOR;
 }
 
-/** Two-gate trust classification (P8). Relevance already decided this fact was worth considering; this decides how it may be surfaced. Precedence spec (normative): when the three trust signals -- lifecycle `status`/contradiction outcome, anchor `freshness`, and decay-adjusted `confidence` -- conflict, they are consulted in this strict order, and an earlier rule always wins over every later one: 1. status / contradiction (strongest): `status="pending"` (S9), or a contradiction outcome of `superseded`/`contested` (P4) => "withheld". No freshness verdict or confidence can rescue a fact the lifecycle/dedup layer has excluded. (`superseded` facts are also filtered out of the candidate pool by `retrieve()` before this function runs; the check here is defensive for any direct caller.) 2. anchor freshness `contradicted` (P3/S1) => "withheld" -- including for `pinned` facts (S8: a pin exempts a fact from time-decay only, never from anchor suppression). 3. anchor freshness `affirmed` => "ground-truth", unless the decay-adjusted confidence of a non-pinned preference has fallen below `GROUND_TRUTH_CONFIDENCE_FLOOR` (Section 6), in which case => "hint". Confidence/decay is the weakest signal: it can only ever downgrade an affirmed fact to a hint -- it never withholds, and never upgrades anything. 4. anchor freshness `unverified` (the fallthrough) => "hint" regardless of confidence: a fact whose proposition cannot currently be confirmed is never ground truth, no matter how confident (P1/P3). `buildDisplay` mirrors this exact precedence order when choosing its caveat wording, so the trust level and the self-caveating display string can never disagree about which signal won. */
+/** Two-gate trust classification (P8). Relevance already decided this fact was worth considering; this decides how it may be surfaced. Precedence spec (normative): when the three trust signals -- lifecycle `status`/contradiction outcome, anchor `freshness`, and decay-adjusted `confidence` -- conflict, they are consulted in this strict order, and an earlier rule always wins over every later one: 1. status / contradiction (strongest): `status="pending"` (S9), or a contradiction outcome of `superseded`/`contested` (P4) => "withheld". No freshness verdict or confidence can rescue a fact the lifecycle/dedup layer has excluded. (`superseded` facts are also filtered out of the candidate pool by `retrieve()` before this function runs; the check here is defensive for any direct caller.) 2. anchor freshness `contradicted` (P3/S1) => "withheld" -- including for `pinned` facts (S8: a pin exempts a fact from time-decay only, never from anchor suppression). 3. anchor freshness `affirmed` => "ground-truth", unless the decay-adjusted confidence of a non-pinned preference has fallen below `GROUND_TRUTH_CONFIDENCE_FLOOR` (Section 6), in which case => "hint"; an unapproved derived row (isUnapprovedDerived; Rulings 52 and 58) is capped at hint the same way on every write path. Confidence/decay is the weakest signal: it can only ever downgrade an affirmed fact to a hint -- it never withholds, and never upgrades anything. 4. anchor freshness `unverified` (the fallthrough) => "hint" regardless of confidence: a fact whose proposition cannot currently be confirmed is never ground truth, no matter how confident (P1/P3). `buildDisplay` mirrors this exact precedence order when choosing its caveat wording, so the trust level and the self-caveating display string can never disagree about which signal won. */
 function classifyTrust(fact: Fact, freshness: AnchorVerdict, contradiction: ContradictionOutcome, now: Date): TrustLevel {
   if (fact.status === "pending" || contradiction !== "none") {
     return "withheld";
@@ -603,7 +606,7 @@ function classifyTrust(fact: Fact, freshness: AnchorVerdict, contradiction: Cont
     return "withheld";
   }
   if (freshness === "affirmed") {
-    return isDecayedBelowGroundTruth(fact, now) ? "hint" : "ground-truth";
+    return isUnapprovedDerived(fact) || isDecayedBelowGroundTruth(fact, now) ? "hint" : "ground-truth";
   }
   return "hint";
 }
@@ -673,7 +676,7 @@ function buildDisplay(
   const alwaysCaveat = fact.kind === "preference" || fact.kind === "correction";
 
   if (freshness === "affirmed") {
-    return alwaysCaveat ? withCta(`stored ${label} (verify): ${body}`, showCommand) : withCta(`${label}: ${body}`, showCommand);
+    return alwaysCaveat || isUnapprovedDerived(fact) ? withCta(`stored ${label} (verify): ${body}`, showCommand) : withCta(`${label}: ${body}`, showCommand);
   }
 
   const month = fact.captured_at.slice(0, 7);
@@ -843,8 +846,6 @@ export interface RetrieveOutcome {
   readonly zeroSignal: boolean;
   /** True only when a backend was configured, the dense step ran for a non-empty query, and it contributed no rank list: loading it or embedding the query failed, or no candidate vector matched the query vector's length. False when none is configured, when the backend answered, and when the caller's budget was too small to try (a deliberate choice, not a degradation); a store whose vectors came from another model is flagged by the seam (`planEmbeddingRanking`), not here. */
   readonly embeddingDegraded: boolean;
-  /** Ids of the contested facts the read-time injection screen held in this call (`resolveContradictions`'s `readTimeHolds`). The caller records one `capture_held_injection` row per id (storage.ts `recordReadTimeHold`); retrieval itself writes nothing, since it never takes a database handle. */
-  readonly readTimeHolds: readonly string[];
 }
 
 /** Whether `fact` has been written into a rule file by the user (`Fact.codified_by` names it), which keeps it out of every injected recall. An empty or whitespace-only value counts as unset, so a blank ref can never withhold a fact. */
@@ -853,18 +854,34 @@ export function isCodified(fact: Fact): boolean {
 }
 
 /** Whether recall would still surface `holder`, the fact a narrowing hold names: not codified into a rule file, bound to the root being recalled (a holder recall at that root never surfaces would withhold the older fact with no replacement) and not anchor-`contradicted` (an expired `valid-until` is the case this exists for). The one definition both recall gates and the persisted release (src/reviewActions.ts) use, so the in-memory and stored verdicts cannot drift. */
-export function holderStillRecalled(holder: Fact, root: string, anchorDeadline?: number, anchorCacheStore?: AnchorCacheStore): boolean {
+export function wouldRecallSurface(holder: Fact, root: string, anchorDeadline?: number, anchorCacheStore?: AnchorCacheStore): boolean {
   return !isCodified(holder) && isBoundToRoot(holder, root) && evaluateFactFreshness(holder, root, anchorDeadline, undefined, anchorCacheStore) !== "contradicted";
 }
 
-/** The correctness gate `retrieve()` applies before ranking, extracted so another consumer of the live store -- today only `mem dream`'s premise pool -- can filter to facts mem would actually assert without reimplementing contradiction resolution and freshness evaluation by hand. `facts` may be the full store contents (this does its own status filtering, same as `retrieve()`). Excludes: `superseded`, `pending`, `contested`, and contradiction losers (mirrors `contradictionFromStatus`'s "withheld" outcomes), plus anything anchor-`contradicted` against `root`. `unverified` is not grounds for exclusion here either -- only `contradicted` is. */
-export function selectVerifiedFacts(
-  facts: readonly Fact[],
-  root: string,
-  anchorDeadline?: number,
-  anchorCacheStore?: AnchorCacheStore
-): readonly Fact[] {
-  const released = releaseLapsedHoldsIn(facts, (holder) => holderStillRecalled(holder, root, anchorDeadline, anchorCacheStore));
+/** Each fact's status through `liveStatusFor`, so recall reads the held status the persisted path stores. */
+export function effectiveFacts(facts: readonly Fact[]): Fact[] {
+  return facts.map((fact) => {
+    const status = liveStatusFor(fact, fact.status);
+    return status === fact.status ? fact : { ...fact, status };
+  });
+}
+
+/** Options for selectVerifiedFacts; `screenHeldIds` keeps a screen-held row pending on a lapsed hold. */
+export interface SelectVerifiedOptions {
+  readonly root: string;
+  readonly anchorDeadline?: number;
+  readonly anchorCacheStore?: AnchorCacheStore;
+  readonly screenHeldIds: ReadonlySet<string>;
+}
+
+/** The correctness gate `retrieve()` applies before ranking, shared with `mem dream`'s premise pool. */
+export function selectVerifiedFacts(facts: readonly Fact[], options: SelectVerifiedOptions): readonly Fact[] {
+  const { root, anchorDeadline, anchorCacheStore } = options;
+  const released = releaseLapsedHoldsIn(
+    effectiveFacts(facts),
+    (holder) => wouldRecallSurface(holder, root, anchorDeadline, anchorCacheStore),
+    { screenHeldIds: options.screenHeldIds }
+  );
   const liveCandidates = released.filter((fact) => fact.status !== "superseded");
   const { facts: resolved } = resolveContradictions(liveCandidates);
   return resolved.filter((fact) => {
@@ -881,9 +898,13 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   const anchorDeadline = budgetNow() + (options.anchorTimeBudgetMs ?? DEFAULT_ANCHOR_TIME_BUDGET_MS);
 
   // Superseded facts are excluded up front — "kept for audit, not surfaced" (P4) is unconditional, unlike pending/contested which can still appear (caveated) outside --hint-format. A hold whose holder is gone, superseded, pending, codified or expired is released first, from the pool as handed in: a superseded holder is dropped by the filter below.
-  const released = releaseLapsedHoldsIn(facts, (holder) => holderStillRecalled(holder, options.root, anchorDeadline, options.anchorCacheStore));
+  const released = releaseLapsedHoldsIn(
+    effectiveFacts(facts),
+    (holder) => wouldRecallSurface(holder, options.root, anchorDeadline, options.anchorCacheStore),
+    { screenHeldIds: options.screenHeldIds }
+  );
   const liveCandidates = released.filter((fact) => fact.status !== "superseded");
-  const { facts: resolved, readTimeHolds } = resolveContradictions(liveCandidates);
+  const { facts: resolved } = resolveContradictions(liveCandidates);
   // A codified fact (`Fact.codified_by`) is already in a rule file the host loads, so injecting it again is redundant. Dropped after contradiction resolution, not before, so a codified fact still supersedes its rivals; clearing `codified_by` is all it takes to bring it back.
   const pool = resolved.filter((fact) => fact.status !== "superseded" && !isCodified(fact));
 
@@ -898,7 +919,7 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   const filtered = pool.filter((fact) => !shadowed.has(fact.id) && matchesFilters(fact, options, now));
   if (filtered.length === 0) {
     // `zeroSignal: false` here, not `true`: this is an empty candidate pool (nothing survived scope/status filtering, possibly an empty store), not a real pool that no rank list could match against. The seam's "nothing matched this query" footer clause keys off `zeroSignal` specifically to describe the latter -- asserting it here would fire that clause for an empty store, which has nothing to do with the query at all.
-    return { results: [], totalNonWithheld: 0, shownNonWithheld: 0, anchorBudgetHits: 0, withheldCount: 0, zeroSignal: false, embeddingDegraded: false, readTimeHolds };
+    return { results: [], totalNonWithheld: 0, shownNonWithheld: 0, anchorBudgetHits: 0, withheldCount: 0, zeroSignal: false, embeddingDegraded: false };
   }
 
   const bm25Scores = computeBm25Scores(filtered, options.query);
@@ -987,7 +1008,9 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
   const results: RetrievedFact[] = filtered.map((fact) => {
     const freshness = freshnessById.get(fact.id) ?? "unverified";
     const contradiction = contradictionFromStatus(fact.status);
-    const trust = classifyTrust(fact, freshness, contradiction, now);
+    // A row the injection screen holds is withheld whatever its stored status says.
+    const screenHeld = options.screenHeldIds.has(fact.id);
+    const trust = screenHeld ? "withheld" : classifyTrust(fact, freshness, contradiction, now);
     return {
       fact,
       score: applyKindBoost(fact, fusedScores.get(fact.id) ?? 0),
@@ -997,7 +1020,10 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
       freshness,
       contradiction,
       trust,
-      display: buildDisplay(
+      // The screen-hold step's placeholder: label and inspect hint only, never the body, subject or value.
+      display: screenHeld
+        ? `${options.hintStyle === "terse" ? TERSE_KIND_LABEL[fact.kind] : KIND_LABEL[fact.kind]} (held by the injection screen): mem show ${fact.id} to inspect`
+        : buildDisplay(
         fact,
         freshness,
         contradiction,
@@ -1039,6 +1065,5 @@ export async function retrieve(facts: readonly Fact[], options: RetrievalOptions
     withheldCount,
     zeroSignal,
     embeddingDegraded,
-    readTimeHolds,
   };
 }

@@ -1,4 +1,4 @@
-/** Trust tags for `mem export` rows: what lets `mem import --from-json` keep a row's trust fields without taking a file's word for them. The mechanism is an HMAC-SHA256 under a per-install secret (`export-trust.key` in the mem home, 32 random bytes as hex, created owner-only on first use and never written to any export). Each exported row carries `trust_tag`, the MAC of its id, text, kind, scope, subject, value and trust fields (`source_type`, `status`, `prior_status`, `held_by`, `codified_by`, `approved_by`). A restore honours a row's trust fields only when the tag verifies under this install's key; a crafted, edited, foreign or legacy row does not verify and is treated as derived (src/exportImport.ts). Limit: the key's owner-only mode is enforced on POSIX; on Windows the file relies on the profile directory's ACL, as the database does. revisit-when: a key rotation or a shared-key export between installs is wanted. */
+/** Trust tags for `mem export` rows: what lets `mem import --from-json` keep a row's trust fields without taking a file's word for them. The mechanism is an HMAC-SHA256 under a per-install secret (`export-trust.key` in the mem home, 32 random bytes as hex, created owner-only on first use and never written to any export). Each exported row carries `trust_tag`, the MAC of its id, text, kind, scope, subject, value, trust fields and hold fields (`source_type`, `status`, `prior_status`, `held_by`, `codified_by`, `approved_by`, `why`, `anchor`, `source_ref`, `scope_root`, `scope_repo`, `capture_root`, `captured_at`, `confidence`). A restore honours a row's trust fields only when the tag verifies under this install's key; a crafted, edited, foreign or legacy row does not verify and is treated as derived (src/exportImport.ts). Limit: the key's owner-only mode is enforced on POSIX; on Windows the file relies on the profile directory's ACL, as the database does. revisit-when: a key rotation or a shared-key export between installs is wanted. */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import type Database from "better-sqlite3";
 
 import { resolveMemHome } from "./db.js";
+import { liveStatusFor } from "./eligibility.js";
 import { MEM_DB_MODE, MEM_HOME_MODE, restrictPermissions } from "./fileUtils.js";
 import type { Fact } from "./types.js";
 
@@ -13,9 +14,9 @@ import type { Fact } from "./types.js";
 export const EXPORT_TRUST_KEY_FILE = "export-trust.key";
 
 /** Domain separator and format version, first element of every MAC input. */
-const TAG_DOMAIN = "mem-export-trust/1";
+const TAG_DOMAIN = "mem-export-trust/2";
 
-/** The fields a tag covers, as they appear on an exported row. `approved_by` is `"review"` when a person promoted the row in `mem review`, else null. */
+/** The fields a tag covers, as they appear on an exported row. `approved_by` is the row's approval: `"review"` when a person promoted it in `mem review`, `"import"` when a verified tag approved it on import, else null. */
 export interface TrustedRow {
   readonly id: string;
   readonly text: string;
@@ -29,6 +30,14 @@ export interface TrustedRow {
   readonly held_by: string | null;
   readonly codified_by: string | null;
   readonly approved_by: string | null;
+  readonly why: string | null;
+  readonly anchor: string | null;
+  readonly source_ref: string | null;
+  readonly scope_root: string | null;
+  readonly scope_repo: string | null;
+  readonly capture_root: string | null;
+  readonly captured_at: string | null;
+  readonly confidence: number | null;
 }
 
 /** The mem home a store lives in: the directory holding its database file, or the resolved home for an in-memory store. */
@@ -95,6 +104,14 @@ export function tagRow(key: Buffer, row: TrustedRow): string {
     row.held_by,
     row.codified_by,
     row.approved_by,
+    row.why,
+    row.anchor,
+    row.source_ref,
+    row.scope_root,
+    row.scope_repo,
+    row.capture_root,
+    row.captured_at,
+    row.confidence,
   ]);
   return createHmac("sha256", key).update(input).digest("hex");
 }
@@ -107,10 +124,9 @@ export function verifyRowTag(key: Buffer | null, row: TrustedRow, tag: unknown):
   return timingSafeEqual(Buffer.from(tagRow(key, row), "hex"), Buffer.from(tag, "hex"));
 }
 
-/** The export fields `mem export` adds to a row: who approved it and its tag. `approvedBy` comes from the audit log (`storage.isApprovedByReview`), never from the row. */
-export function trustFieldsFor(key: Buffer, fact: Fact, approvedBy: "review" | null): { readonly approved_by: "review" | null; readonly trust_tag: string } {
+/** The export field `mem export` adds to a row: its tag over the covered fields, `approved_by` included (the row carries that field itself). */
+export function trustFieldsFor(key: Buffer, fact: Fact): { readonly trust_tag: string } {
   return {
-    approved_by: approvedBy,
     trust_tag: tagRow(key, {
       id: fact.id,
       text: fact.text,
@@ -119,11 +135,19 @@ export function trustFieldsFor(key: Buffer, fact: Fact, approvedBy: "review" | n
       subject: fact.subject ?? null,
       value: fact.value ?? null,
       source_type: fact.source_type,
-      status: fact.status,
+      status: liveStatusFor(fact, fact.status),
       prior_status: fact.prior_status ?? null,
       held_by: fact.held_by ?? null,
       codified_by: fact.codified_by ?? null,
-      approved_by: approvedBy,
+      approved_by: fact.approval,
+      why: fact.why ?? null,
+      anchor: fact.anchor ?? null,
+      source_ref: fact.source_ref ?? null,
+      scope_root: fact.scopeRoot ?? null,
+      scope_repo: fact.scopeRepo ?? null,
+      capture_root: fact.captureRoot ?? null,
+      captured_at: fact.captured_at,
+      confidence: fact.confidence,
     }),
   };
 }

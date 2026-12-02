@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { stripComments } from "../support/stripComments.js";
 
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src");
 
@@ -11,10 +12,6 @@ const OWNER = "cliRuntime.ts";
 
 /** A `JSON.stringify(<value>, null, <indent>)` call in code; comments are stripped before matching. */
 const PRETTY_STRINGIFY = /JSON\.stringify\([^;]*?,\s*null\s*,\s*\d+\s*\)/;
-
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-}
 
 describe("--json output serialization", () => {
   it("only cliRuntime.ts pretty-prints JSON; every other module uses formatJson/writeOutput", () => {

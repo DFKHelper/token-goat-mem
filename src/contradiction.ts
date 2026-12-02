@@ -1,7 +1,7 @@
 /** Deterministic subject+value contradiction detection (design plan P4, Section 6, review S5/S8). No embeddings, no NLP/NLI. Two facts with the same `subject` and `scope` but different `value` are a contradiction. Resolution is deterministic: - prefer higher provenance (user > derived), then newer `captured_at`; - the loser is marked `superseded` (kept for audit, not surfaced); - if precedence is genuinely tied (same provenance rank AND same `captured_at`), the entire subject+scope group is ambiguous and every fact in it is marked `contested` — withheld from ground truth entirely, left for a human to resolve via `mem review` (P4). Free-text facts without a `subject`/`value` key are not evaluated here (deferred per Section 5 / Open Question 2). `pending` and already-`superseded` facts do not participate: only `active` and `pinned` facts are live enough to contradict one another (pins are not exempt from this — S8). */
 
 import { SUPERSEDED_BY_FACT_PREFIX } from "./db.js";
-import { holdReasonFor } from "./injectionScreen.js";
+import { eligibilityOf, holdReasons, liveStatusFor } from "./eligibility.js";
 import { isInsideOrEqual, normalizePath } from "./pathUtils.js";
 import { normalizeValue } from "./storage.js";
 import type { Fact, FactScope, FactStatus } from "./types.js";
@@ -24,29 +24,84 @@ function isKeyedDetectionFact(fact: Fact): fact is KeyedFact {
   return fact.subject !== null && fact.value !== null && DETECTION_ELIGIBLE_STATUSES.includes(fact.status);
 }
 
+/** The `pending` update for a detection-eligible row that eligibility holds; a held row neither wins nor loses a bucket. */
+function heldUpdateFor(fact: Fact): FactStatusUpdate[] {
+  if (!DETECTION_ELIGIBLE_STATUSES.includes(fact.status)) {
+    return [];
+  }
+  const eligibility = eligibilityOf(fact);
+  if (eligibility.live) {
+    return [];
+  }
+  return [{ factId: fact.id, previousStatus: fact.status, nextStatus: "pending", reason: `Held pending: ${holdReasons(eligibility.holds)}.` }];
+}
+
+/** A derived row no approval has vouched for: it may not displace a user-sourced or approved row. */
+export function isUnapprovedDerived(fact: Fact): boolean {
+  switch (fact.source_type) {
+    case "user":
+      return false;
+    case "derived":
+      return fact.approval !== "review" && fact.approval !== "import";
+    default: {
+      const unhandled: never = fact.source_type;
+      throw new Error(`unhandled source_type: ${String(unhandled)}`);
+    }
+  }
+}
+
+/** Holds each unapproved derived row that disagrees with a user-sourced or approved row in its bucket. */
+function disputedChallengerUpdates(bucket: SubjectScopeBucket): FactStatusUpdate[] {
+  const incumbents = bucket.facts.filter((fact) => !isUnapprovedDerived(fact));
+  return bucket.facts
+    .filter((fact) => isUnapprovedDerived(fact) && incumbents.some((incumbent) => normalizedFactValue(incumbent.value) !== normalizedFactValue(fact.value)))
+    .map((fact): FactStatusUpdate => ({
+      factId: fact.id,
+      previousStatus: fact.status,
+      nextStatus: "pending",
+      reason:
+        `Held pending: unapproved derived value "${fact.value}" on subject "${bucket.subject}" (scope=${bucket.scope}) ` +
+        `disputes a user-sourced or approved value it cannot displace.`,
+    }));
+}
+
 /** The status a fact leaving `contested` returns to. A pin is a deliberate user act that exempts a fact from time-decay, and contesting it overwrote that status -- so reinstating unconditionally to `active` would silently destroy the pin as a side effect of an unrelated contradiction being resolved. `prior_status` (storage.setFactStatus) records what to come back to; `active` is the fallback for rows written before that column existed. */
 export function reinstatedStatus(fact: Fact): "active" | "pinned" {
   return fact.prior_status === "pinned" ? "pinned" : "active";
 }
 
-/** Whether `fact` is a narrowing hold: contested with `held_by` naming the newer fact that narrows it. The reinstatement pass below must not clear it, because the hold was placed by src/narrowing.ts, not by this detector, and no subject bucket exists to resolve it from. Only `mem review --promote` (or any write that returns the fact to circulation, see `setFactStatus`), or a holder that no longer counts (see `holderCounts`), lifts it. */
+/** Whether `fact` is a narrowing hold: contested with `held_by` naming the newer fact that narrows it. The reinstatement pass below must not clear it, because the hold was placed by src/narrowing.ts, not by this detector, and no subject bucket exists to resolve it from. Only `mem review --promote` (or any write that returns the fact to circulation, see `setFactStatus`), or a holder that no longer keeps it (see `holdReleased`), lifts it. */
 export function isNarrowingHold(fact: Fact): boolean {
   return fact.status === "contested" && typeof fact.held_by === "string" && fact.held_by.length > 0;
 }
 
-/** Whether the fact a hold names still withholds the older rule: it is present, live (`active` or `pinned`) and `usable` says recall would still surface it (the caller owns codified and expired-anchor judgement, which need modules this one must not import). A missing, forgotten, superseded, pending, contested, codified or expired holder means the older rule has no visible replacement, so the hold must not stand: withholding a rule nothing replaces is the costly error, releasing one is not. */
-export function holderCounts(holder: Fact | undefined, usable: (holder: Fact) => boolean): boolean {
-  return holder !== undefined && (holder.status === "active" || holder.status === "pinned") && usable(holder);
+/** The one narrowing-release decision, shared by the read path and the persisted release: a hold lapses when its holder is missing, held (not live), superseded, not one recall would still surface (`usable`: the caller owns codified and expired-anchor judgement), or a plain pending row. A holder that eligibility holds is not live, so the broader fact is the effective value in that scope, which recall already shows. */
+export function holdReleased(holder: Fact | undefined, usable: (holder: Fact) => boolean): boolean {
+  if (holder === undefined || !eligibilityOf(holder).live) {
+    return true;
+  }
+  const standing = holder.status === "active" || holder.status === "pinned";
+  return !(standing && usable(holder));
 }
 
 /** `facts` with every narrowing hold whose holder no longer counts returned to the status it held before (and `held_by` cleared), in memory only. `facts` must carry the holder's row whatever its status -- a superseded holder is what this exists to see -- so a recall path calls it on the pool it was handed before dropping superseded rows. A holder absent from `facts` is treated as gone, which on a caller-filtered pool can release a hold whose holder is merely out of that pool's scope: the cheap direction, the older rule injects beside a newer one it was not shown with. The persisted counterpart is `releaseLapsedHolds` in src/narrowing.ts. */
-export function releaseLapsedHoldsIn(facts: readonly Fact[], usable: (holder: Fact) => boolean): Fact[] {
+export function releaseLapsedHoldsIn(
+  facts: readonly Fact[],
+  usable: (holder: Fact) => boolean,
+  options: LapsedHoldOptions
+): Fact[] {
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
+  const screenHeld = options.screenHeldIds;
   return facts.map((fact) =>
-    isNarrowingHold(fact) && !holderCounts(byId.get(fact.held_by as string), usable)
-      ? { ...fact, status: holdReasonFor(fact) === null ? reinstatedStatus(fact) : "pending", held_by: null }
+    isNarrowingHold(fact) && holdReleased(byId.get(fact.held_by as string), usable)
+      ? { ...fact, status: screenHeld.has(fact.id) || !eligibilityOf(fact).live ? "pending" : reinstatedStatus(fact), held_by: null }
       : fact
   );
+}
+
+/** Options for releaseLapsedHoldsIn: screenHeldIds rows stay pending while the screen holds them. */
+export interface LapsedHoldOptions {
+  readonly screenHeldIds: ReadonlySet<string>;
 }
 
 /** One subject+scope bucket that contains two or more distinct values, i.e. a live contradiction. */
@@ -63,7 +118,7 @@ export interface ContradictionGroup {
 export interface FactStatusUpdate {
   readonly factId: string;
   readonly previousStatus: FactStatus;
-  readonly nextStatus: "superseded" | "contested" | "active" | "pinned";
+  readonly nextStatus: "superseded" | "contested" | "active" | "pinned" | "pending";
   readonly reason: string;
 }
 
@@ -194,14 +249,12 @@ export function sameContradictionBucket(a: Fact, b: Fact, groups: ReadonlyMap<st
   return groupA !== undefined && groupA === groups.get(b.id);
 }
 
-/** Detects deterministic subject+value contradictions among the given facts and computes the status updates required to resolve them. Pure function: does not mutate its input and performs no I/O. Callers (e.g. a store module) are responsible for persisting `updates`. */
-export function detectContradictions(facts: readonly Fact[]): ContradictionDetectionResult {
-  const eligibleFacts = facts.filter(isKeyedDetectionFact);
-  const groupIds = computeContradictionBucketGroups(eligibleFacts);
+/** Groups keyed facts into subject+scope buckets by project-identity group. */
+function subjectScopeBuckets(facts: readonly KeyedFact[]): Map<string, SubjectScopeBucket> {
+  const groupIds = computeContradictionBucketGroups(facts);
   const buckets = new Map<string, SubjectScopeBucket>();
-
-  for (const fact of eligibleFacts) {
-    // Every eligible fact has a non-null subject, so computeContradictionBucketGroups always assigns it a group id -- the `undefined` case cannot happen here, only the type is optional.
+  for (const fact of facts) {
+    // Every keyed fact has a subject, so it always has a group id; `undefined` only widens the lookup type.
     const groupId = groupIds.get(fact.id);
     if (groupId === undefined) {
       continue;
@@ -213,9 +266,21 @@ export function detectContradictions(facts: readonly Fact[]): ContradictionDetec
       buckets.set(groupId, { subject: fact.subject, scope: fact.scope, facts: [fact] });
     }
   }
+  return buckets;
+}
+
+/** Detects deterministic subject+value contradictions among the given facts and computes the status updates required to resolve them. Pure function: does not mutate its input and performs no I/O. Callers (e.g. a store module) are responsible for persisting `updates`. */
+export function detectContradictions(facts: readonly Fact[]): ContradictionDetectionResult {
+  const heldUpdates = facts.flatMap(heldUpdateFor);
+  const heldIds = new Set(heldUpdates.map((update) => update.factId));
+  const keyedFacts = facts.filter((fact): fact is KeyedFact => isKeyedDetectionFact(fact) && !heldIds.has(fact.id));
+  // Judge challengers over every keyed fact, then peel them, so a held row never bridges buckets.
+  const challengerUpdates = [...subjectScopeBuckets(keyedFacts).values()].flatMap(disputedChallengerUpdates);
+  const challengerIds = new Set(challengerUpdates.map((update) => update.factId));
+  const buckets = subjectScopeBuckets(keyedFacts.filter((fact) => !challengerIds.has(fact.id)));
 
   const groups: ContradictionGroup[] = [];
-  const updates: FactStatusUpdate[] = [];
+  const updates: FactStatusUpdate[] = [...heldUpdates, ...challengerUpdates];
 
   for (const bucket of buckets.values()) {
     // Normalized for comparison only (case/internal-whitespace-insensitive) -- "pnpm" and "Pnpm" are the same value agreeing, not a contradiction, though each fact still stores and displays its own raw text.
@@ -330,36 +395,22 @@ export function applyContradictionUpdates(facts: readonly Fact[], updates: reado
   const nextStatusById = new Map<string, FactStatus>(updates.map((update) => [update.factId, update.nextStatus]));
   return facts.map((fact) => {
     const nextStatus = nextStatusById.get(fact.id);
-    if (nextStatus === undefined) {
-      return fact;
-    }
-    // A lift into circulation is screened here: an injection-shaped non-user row stays pending.
-    const lifts = nextStatus === "active" || nextStatus === "pinned";
-    return { ...fact, status: lifts && holdReasonFor(fact) !== null ? "pending" : nextStatus };
+    return nextStatus === undefined ? fact : { ...fact, status: nextStatus };
   });
 }
 
-/** Runs contradiction detection and applies the resulting updates in one step, returning the fully-resolved fact list, the contradiction groups that were found, and `readTimeHolds`: the ids of the lifts the read-time screen turned into `pending`. Convenience wrapper around `detectContradictions` + `applyContradictionUpdates`. */
+/** Runs contradiction detection and applies the resulting updates in one step, returning the fully-resolved fact list and the contradiction groups that were found. Convenience wrapper around `detectContradictions` + `applyContradictionUpdates`. */
 export function resolveContradictions(facts: readonly Fact[]): {
   readonly facts: readonly Fact[];
   readonly groups: readonly ContradictionGroup[];
-  readonly readTimeHolds: readonly string[];
 } {
   const { groups, updates } = detectContradictions(facts);
-  const applied = applyContradictionUpdates(facts, updates);
-  const nextStatusById = new Map<string, FactStatus>(updates.map((update) => [update.factId, update.nextStatus]));
-  // Only the screen turns a lift into `pending`, so a lift that came out pending is a read-time hold.
-  const readTimeHolds = facts.flatMap((fact, index) => {
-    const nextStatus = nextStatusById.get(fact.id);
-    const lifts = nextStatus === "active" || nextStatus === "pinned";
-    return lifts && applied[index]?.status === "pending" ? [fact.id] : [];
-  });
-  return { facts: applied, groups, readTimeHolds };
+  return { facts: applyContradictionUpdates(facts, updates), groups };
 }
 
 /** The ground-truth read path (P1/P8). Returns only facts eligible to be surfaced as trusted, current knowledge: `active` and `pinned`. Excludes `pending` (never auto-promoted, S9), `superseded` (lost a contradiction), and — critically — `contested` (ambiguous contradiction, withheld until a human resolves it via `mem review`, P4). Callers building "current truth" views (e.g. the persona/preferences read-model, `--hint-format`) must go through this function rather than filtering `facts` themselves, so a contested subject can never leak into ground truth. */
 export function getGroundTruthFacts(facts: readonly Fact[]): Fact[] {
-  return facts.filter((fact) => GROUND_TRUTH_STATUSES.includes(fact.status));
+  return facts.filter((fact) => GROUND_TRUTH_STATUSES.includes(liveStatusFor(fact, fact.status)));
 }
 
 /** Scope breadth, narrowest highest: a `path` fact is narrower than a `project` fact, which is narrower than `global`. */

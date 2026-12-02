@@ -150,4 +150,17 @@ describe("comments stay single-line", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("skips a tracked path deleted from the working tree instead of failing on it", () => {
+    const root = mkdtempSync(join(tmpdir(), "mem-comments-"));
+    try {
+      writeFileSync(join(root, "kept.ts"), "// first line\n// second line\nexport const x = 1;\n", "utf8");
+      const result = runCommentCheck({ write: false, root, files: ["gone.ts", "kept.ts"] });
+      expect(result.exitCode, `A deleted path should be skipped, not read.\n${result.output.join("\n")}`).toBe(1);
+      expect(result.output.join("\n")).toContain("kept.ts");
+      expect(result.output.join("\n")).not.toContain("gone.ts");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -432,13 +432,13 @@ describe("a restatement's source ref is screened as a pointer, not as an anchor"
   const SENTENCE = { text: "pointer restatement test", kind: "preference" as const, scope: "project" as const };
 
   // fixS6 row N2 (rr6): a System Prompt folder in a restated source_ref is a path name, never an injection hold.
-  it("restating a live fact with a System Prompt folder pointer is not held", () => {
+  it("restating a live derived fact with a System Prompt folder pointer is held, since a restatement grants no approval", () => {
     const first = captureExplicit(db, { ...SENTENCE, root });
     // The live row is non-user (an imported or derived fact): only a non-user source is screened by holdReasonFor.
     db.prepare("UPDATE facts SET source_type = 'derived' WHERE id = ?").run(first.fact.id);
     const second = captureExplicit(db, { ...SENTENCE, root, sourceRef: "docs/System Prompt/notes.md:12" });
-    expect(second.heldForReview).not.toBe(true);
-    expect(second.reaffirmed).toBe(true);
+    expect(second.heldForReview).toBe(true);
+    expect((db.prepare("SELECT status FROM facts WHERE id = ?").get(first.fact.id) as { status: string }).status).toBe("pending");
   });
 
   // fixS8 row (rr7 should 1): the pending-hold anchor in captureExplicit goes through pointerForScreen too.

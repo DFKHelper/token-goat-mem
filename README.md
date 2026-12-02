@@ -81,7 +81,7 @@ npm link
 
 No daemon, no tray icon, no setup wizard. Mem is a short-lived CLI process.
 
-A global install (and every upgrade) also wires mem's Claude Code hooks into your user-level `~/.claude/settings.json` by running `mem init claude-code --user`, so recall works in every project without a separate step. It is idempotent -- unrelated settings are kept, and hooks an older mem wrote are refreshed -- and it never fails the install: if the `mem` on your PATH cannot run the hooks yet, nothing is written and `mem init claude-code --user` finishes the job. npm hides install-script output unless you pass `--foreground-scripts`; `mem doctor` shows hook health either way. The check of the `mem` on your PATH waits up to 10 seconds per probe; set `TOKEN_GOAT_MEM_PROBE_TIMEOUT_MS` (an integer from 100 to 600000 milliseconds) to change that for `mem doctor` and `mem init claude-code`. Set `TOKEN_GOAT_MEM_SKIP_HOOKS=1` to skip it. It is skipped under `sudo` (anything running as someone other than your home directory's owner), so the settings file never ends up owned by root, and it gives up after two minutes rather than hang the install. Only npm runs it: after installing with pnpm, yarn or bun, or with `--ignore-scripts`, run `mem init claude-code --user` yourself. Installing from source (`npm install` in a clone) never touches your settings. On Windows the user-level hooks launch `node` on the installed bundle directly (falling back to the plain `mem` guard if the bundle is gone) to skip npm's slow `mem` shim; see [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
+A global install (and every upgrade) also wires mem's Claude Code hooks into your user-level `~/.claude/settings.json` by running `mem init claude-code --user`, so recall works in every project without a separate step. It is idempotent -- unrelated settings are kept, and hooks an older mem wrote are refreshed -- and it never fails the install: if the `mem` on your PATH cannot run the hooks yet, nothing is written and `mem init claude-code --user` finishes the job. npm hides install-script output unless you pass `--foreground-scripts`; `mem doctor` shows hook health either way. The check of the `mem` on your PATH waits up to 10 seconds per probe; set `TOKEN_GOAT_MEM_PROBE_TIMEOUT_MS` (an integer from 100 to 600000 milliseconds) to change that for `mem doctor` and `mem init claude-code`. Set `TOKEN_GOAT_MEM_SKIP_HOOKS=1` (or `true`, in any case) to skip it. The same variable makes `mem recall`, `mem scan-session`, the reflect Stop hook and `mem hook <event>` do nothing. It is skipped under `sudo` (anything running as someone other than your home directory's owner), so the settings file never ends up owned by root, and it gives up after two minutes rather than hang the install. Only npm runs it: after installing with pnpm, yarn or bun, or with `--ignore-scripts`, run `mem init claude-code --user` yourself. Installing from source (`npm install` in a clone) never touches your settings. On Windows the user-level hooks launch `node` on the installed bundle directly (falling back to the plain `mem` guard if the bundle is gone) to skip npm's slow `mem` shim; see [docs/integrations/claude-code.md](docs/integrations/claude-code.md).
 
 ### Verify the install
 
@@ -232,7 +232,7 @@ Two facts that share topic terms but disagree in polarity (a negation, an `unles
 
 #### `mem dream`
 
-**An evaluation surface, not a capture path:** it writes nothing, and there is no flag that makes it -- the output is a report to read, and anything worth keeping is kept by typing `mem remember`. Off unless `TOKEN_GOAT_MEM_DREAM_URL` (an OpenAI-compatible chat-completions endpoint) and `TOKEN_GOAT_MEM_DREAM_MODEL` are set; `TOKEN_GOAT_MEM_DREAM_API_KEY` is optional, so a local endpoint that wants no auth is sent no header. **With `TOKEN_GOAT_MEM_DREAM_URL`/`_MODEL` set, this command sends stored fact text to that endpoint** -- point it at a local model if the store holds anything you would not paste into a hosted API. (Semantic recall/capture sends text too, when `TOKEN_GOAT_MEM_EMBED_URL`/`_MODEL` are configured; see the disclaimer below.) Sends `active` and `pinned` facts only, newest first, capped at 200 (a superseded fact is one the store has already decided is wrong, and an inference resting on it would carry the store's authority behind a retracted premise). Every returned candidate is checked before it is printed: it must cite at least two of the facts that were actually sent, by an index that resolves, and must not restate a fact already stored -- a candidate failing any of these is dropped rather than shown, so each printed `from:` id is one `mem show` can open. See [Optional: `mem dream`](#optional-mem-dream). `--timeout <ms>` (default 60000), `--json`. Deliberately has no `--root`: dreaming reasons over the whole live store, and a flag that read as scoping while doing nothing would be worse than no flag.
+**An evaluation surface, not a capture path:** the output is a report to read, and anything worth keeping is kept by typing `mem remember`. With `TOKEN_GOAT_MEM_DREAM_URL` unset, the default is the host CLI on your PATH: `claude` (model `claude-haiku-5-5`), else `copilot` (its own default model). `TOKEN_GOAT_MEM_DREAM_MODEL` overrides the model for either. mem checks only that the CLI is on PATH, not that you are logged in; a nonzero exit fails the run with `<name> host CLI exited with status N`. Every run names its backend, such as `via claude (Anthropic)`. Setting `TOKEN_GOAT_MEM_DREAM_URL` (an OpenAI-compatible chat-completions endpoint, with `TOKEN_GOAT_MEM_DREAM_MODEL` required) overrides that default. `TOKEN_GOAT_MEM_DREAM_API_KEY` is optional, so a local endpoint that wants no auth is sent no header. **Fact text goes to the backend's provider (Anthropic for `claude`, GitHub for `copilot`), or to your URL when you set one**; point the URL at a local model if the store holds anything you would not paste into a hosted API. (Semantic recall/capture sends text too, when `TOKEN_GOAT_MEM_EMBED_URL`/`_MODEL` are configured; see the disclaimer below.) Sends `active` and `pinned` facts only, newest first, capped at 200 (a superseded fact is one the store has already decided is wrong, and an inference resting on it would carry the store's authority behind a retracted premise). Every returned candidate is checked before it is printed: it must cite at least two of the facts that were actually sent, by an index that resolves, and must not restate a fact already stored -- a candidate failing any of these is dropped rather than shown, so each printed `from:` id is one `mem show` can open. See [Optional: `mem dream`](#optional-mem-dream). `--timeout <ms>` (default 60000), `--json`. Deliberately has no `--root`: dreaming reasons over the whole live store, and a flag that read as scoping while doing nothing would be worse than no flag.
 
 #### `mem facets`
 
@@ -274,24 +274,25 @@ differs, saying so on `mem recall` and `mem doctor`. `mem embed --all` is the mi
 
 `mem consolidate` can tell that two facts restate each other; it structurally cannot tell that a
 third thing follows from both, because Jaccard over topic terms has no notion of entailment.
-`mem dream` asks a model that question and prints the answer. Same shape as semantic recall above --
-off until you set the URL, any OpenAI-compatible chat-completions endpoint:
+`mem dream` asks a model that question and prints the answer. By default the answering model is the host CLI on your PATH. Setting the URL instead sends to any OpenAI-compatible chat-completions endpoint:
 
 | Variable | |
 | --- | --- |
-| `TOKEN_GOAT_MEM_DREAM_URL` | Full endpoint, e.g. `http://localhost:11434/v1/chat/completions`. Setting it is what turns the command on. |
-| `TOKEN_GOAT_MEM_DREAM_MODEL` | Model name. Required whenever the URL is set. |
+| `TOKEN_GOAT_MEM_DREAM_URL` | Full endpoint, e.g. `http://localhost:11434/v1/chat/completions`. Setting it replaces the host CLI default with this endpoint. |
+| `TOKEN_GOAT_MEM_DREAM_MODEL` | Model name. Required whenever the URL is set; with no URL, it overrides the host CLI's model. |
 | `TOKEN_GOAT_MEM_DREAM_API_KEY` | Optional. Sent as `Authorization: Bearer <key>` only when set, so a local endpoint that wants no auth receives no header. Never logged or echoed; errors name the endpoint host, never its URL or key. |
 
-**It writes nothing, and no flag makes it.** The output is a report; anything in it worth keeping is
+**It does not persist its candidates.** The output is a report; anything in it worth keeping is
 kept by typing `mem remember`, which runs the same secret screening, anchoring, and contradiction
-checks every other fact goes through. That is the whole design: a model is allowed to suggest what
-might follow from the store, and is never allowed to add to it.
+checks every other fact goes through. A model suggests what might follow from the store, and the
+candidates it returns are not stored.
 
-**It sends stored fact text to a chat model, when configured.** Semantic recall/capture sends fact
-(and query) text to an embeddings endpoint too, when `TOKEN_GOAT_MEM_EMBED_URL`/`_MODEL` are set --
-dreaming is not unique in this, it is just the other opt-in path that reaches off this machine. Point
-either at a local model if the store holds anything you would not paste into a hosted API.
+**It sends stored fact text to the backend you run.** By default that is the host CLI's provider
+(Anthropic for `claude`, GitHub for `copilot`). Semantic recall/capture also sends fact (and query)
+text to an embeddings endpoint when `TOKEN_GOAT_MEM_EMBED_URL`/`_MODEL` are set. Point the dream URL
+or the embeddings URL at a local model if the store holds anything you would not paste into a hosted API.
+
+`mem dream` writes `mem dream: sending <n> facts to <provider> (<name>)` to stderr, naming the provider it sends to. The launched `claude` runs with no tools (`--tools ""` and `--safe-mode`), and `copilot` restricts the tools with `--deny-tool shell`, `--deny-tool write` and `--deny-tool url`, along with `--no-custom-instructions` and `--disable-builtin-mcps`. An `http://` `TOKEN_GOAT_MEM_DREAM_URL` is refused unless its host is loopback (`localhost`, `127.0.0.0/8` or `::1`).
 
 Only `active` and `pinned` facts are sent, newest first, capped at 200 -- a superseded fact is one
 the store has already decided is wrong, and an inference resting on it would carry the store's
@@ -328,6 +329,43 @@ dream: qwen3:8b via localhost  facts_sent=34
 > first `mem epoch --gc` after upgrade. The cost is stated plainly — two facts on one subject
 > captured in two clones are both in scope and are not detected as rivals.
 
+### Use a local model (Ollama, LM Studio, llama.cpp)
+
+A local model keeps fact text on your machine. With no URL set, `mem dream` uses the `claude` CLI if it is on PATH, else `copilot`; it checks only that the binary is on PATH, not that you are logged in. Set the URL variables below only if you want the text to stay local. Each URL is a full endpoint: mem posts to exactly the path you give it, so include the route (`/v1/chat/completions` or `/v1/embeddings`) yourself.
+
+| Variable | Example value |
+| --- | --- |
+| `TOKEN_GOAT_MEM_DREAM_URL` | `http://localhost:11434/v1/chat/completions` |
+| `TOKEN_GOAT_MEM_DREAM_MODEL` | `qwen3:14b` (required with the URL) |
+| `TOKEN_GOAT_MEM_DREAM_API_KEY` | optional |
+| `TOKEN_GOAT_MEM_EMBED_URL` | `http://localhost:11434/v1/embeddings` |
+| `TOKEN_GOAT_MEM_EMBED_MODEL` | `nomic-embed-text` (required with the URL) |
+| `TOKEN_GOAT_MEM_EMBED_API_KEY` | optional |
+
+Ollama serves an OpenAI-compatible API at `http://localhost:11434/v1` by default, LM Studio at `http://localhost:1234/v1`, and llama.cpp's `llama-server` at `http://localhost:8080/v1`; append `/chat/completions` or `/embeddings` to the one you use. The model names in the table are for example. With Ollama, `ollama pull <model>` fetches a model and `ollama list` shows the models you have. Any other OpenAI-compatible server works the same way: use the full endpoint that server exposes.
+
+Persist them in bash or zsh by adding these lines to `~/.bashrc` or `~/.zshrc`, then open a new shell:
+
+```bash
+export TOKEN_GOAT_MEM_DREAM_URL="http://localhost:11434/v1/chat/completions"
+export TOKEN_GOAT_MEM_DREAM_MODEL="qwen3:14b"
+export TOKEN_GOAT_MEM_EMBED_URL="http://localhost:11434/v1/embeddings"
+export TOKEN_GOAT_MEM_EMBED_MODEL="nomic-embed-text"
+```
+
+In PowerShell, set them in the `User` scope so they persist, then open a new terminal:
+
+```powershell
+[Environment]::SetEnvironmentVariable("TOKEN_GOAT_MEM_DREAM_URL", "http://localhost:11434/v1/chat/completions", "User")
+[Environment]::SetEnvironmentVariable("TOKEN_GOAT_MEM_DREAM_MODEL", "qwen3:14b", "User")
+[Environment]::SetEnvironmentVariable("TOKEN_GOAT_MEM_EMBED_URL", "http://localhost:11434/v1/embeddings", "User")
+[Environment]::SetEnvironmentVariable("TOKEN_GOAT_MEM_EMBED_MODEL", "nomic-embed-text", "User")
+```
+
+Paste-ready prompt for your AI assistant:
+
+> Check that Ollama is running on localhost port 11434. If `ollama list` does not show `qwen3:14b` or `nomic-embed-text`, run `ollama pull` for each missing model. Then set these for my shell: `TOKEN_GOAT_MEM_DREAM_URL=http://localhost:11434/v1/chat/completions`, `TOKEN_GOAT_MEM_DREAM_MODEL=qwen3:14b`, `TOKEN_GOAT_MEM_EMBED_URL=http://localhost:11434/v1/embeddings`, `TOKEN_GOAT_MEM_EMBED_MODEL=nomic-embed-text`. Persist them, open a new shell, and run `mem doctor --probe-embeddings` and `mem dream`. Show me the output of each.
+
 ## Walkthrough
 
 Paste this into a terminal (uses a throwaway home so it never touches your real data):
@@ -350,7 +388,7 @@ Both facts share the subject `package-manager` with different values — a contr
 
 ```bash
 mem epoch --gc
-# epoch=3  contradictions_resolved=1  preferences_decayed_below_floor=0  pruned_superseded_facts=0  pruned_sources=0  pruned_audit_log_rows=0  pruned_recall_log_rows=0  pruned_anchor_cache_rows=0
+# epoch=3  contradictions_resolved=1  held=0  preferences_decayed_below_floor=0  pruned_superseded_facts=0  pruned_sources=0  pruned_audit_log_rows=0  pruned_recall_log_rows=0  pruned_anchor_cache_rows=0
 
 mem list
 # 21a1330e-...  [preference/active] package-manager=bun  switched to bun

@@ -2,7 +2,8 @@
 import { describe, it, expect } from "vitest";
 
 import { HIDDEN_CODE_POINT_RANGES, ZERO_WIDTH_SPACE } from "../src/hiddenCodePoints.js";
-import { holdReasonFor, pointerForScreen, screenForInjection, uncoveredFieldHold } from "../src/injectionScreen.js";
+import { eligibilityOf } from "../src/eligibility.js";
+import { holdReasonFor, pointerForScreen, screenForInjection } from "../src/injectionScreen.js";
 
 const BASE = { text: "Use tabs", kind: "decision", source_type: "derived" } as const;
 
@@ -27,7 +28,7 @@ describe("pointerForScreen keeps hidden characters", () => {
     const source_ref = `System${character}Prompt/notes.md`;
     expect(screenForInjection({ ...BASE, source_ref }).shapes).toContain("hidden-unicode");
     expect(holdReasonFor({ ...BASE, source_ref })?.injectionShaped).toBe(true);
-    expect(uncoveredFieldHold({ ...BASE, source_ref })).not.toBeNull();
+    expect(eligibilityOf({ ...BASE, subject: null, value: null, anchor: null, source_ref, approval: "import" }).live).toBe(false);
     expect(pointerForScreen(source_ref)).toBe(source_ref);
   });
 

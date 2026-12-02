@@ -201,7 +201,7 @@ describe("mem doctor on a store behind the newest schema", () => {
     expect(failed.includes(schema as RecallFinding), "the pending-migration finding is not among the findings --strict fails on").toBe(false);
     // Only fail findings set the --strict exit, so a slow machine tripping some other check does not make this row fail.
     expect(result.exitCode, `--strict exits 1 exactly when a finding fails: ${JSON.stringify(failed)}`).toBe(failed.length > 0 ? 1 : 0);
-    expect(schema?.message).toBe(`schema: ${String(pending)} migration${pending === 1 ? "" : "s"} pending (the next write applies them)`);
+    expect(schema?.message).toBe(`schema: ${String(pending)} migration${pending === 1 ? "" : "s"} pending (applied the next time a command opens the store)`);
     const raw = new Database(resolveDbPath(), { readonly: true, fileMustExist: true });
     try {
       expect(raw.pragma("user_version", { simple: true }), "doctor is read-only and must leave the store un-migrated").toBe(userVersion);

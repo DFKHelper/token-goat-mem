@@ -9,15 +9,16 @@ import { AUTO_SNAPSHOT_INTERVAL_MS, listSnapshots } from "./backup.js";
 import { EXIT_USER_ERROR, extractErrorMessage, guard, writeOutput } from "./cliRuntime.js";
 import { openDbReadOnly, resolveBackupDir, resolveDbPath } from "./db.js";
 import { MIGRATIONS } from "./migrations.js";
-import { DREAM_MODEL_ENV, DREAM_URL_ENV, dreamEndpointLabel, readDreamConfig } from "./dream.js";
+import { DREAM_MODEL_ENV, DREAM_URL_ENV } from "./dream.js";
+import { resolveDreamBackend } from "./dreamBackend.js";
 import { EMBED_MODEL_ENV, EMBED_URL_ENV, endpointLabelFor, readEmbeddingConfig, createHttpEmbeddingBackend, type EmbeddingConfig, type EmbeddingMeta } from "./embeddings.js";
 import { summarizeHookOutcomes, type HookOutcomeSummary } from "./hookOutcomes.js";
 import { HINT_LINE_CEILING, HINT_PINNED_RESERVE } from "./integration-seam.js";
-import { countEmbeddedFacts, countFacts, countFactsWithTerms, countRationaleCoverage, getEmbeddingMeta, getEpoch } from "./storage.js";
+import { countEffectiveLive, countEmbeddedFacts, countFacts, countFactsWithTerms, countRationaleCoverage, getEmbeddingMeta, getEpoch } from "./storage.js";
 import { formatAge, MS_PER_DAY, parseStrictIsoTimestamp } from "./timeUtils.js";
 import { FACT_STATUSES } from "./types.js";
 import { createProbeBudget, describeHookDivergence, describeLaunchTime, describeWiringDrift, wiringHomeFromEnv, type ProbeBudget } from "./doctorWiring.js";
-import { checkClaudeHookHealth, claudeHookTimeoutSeconds, describeHookGap, installedClaudeHookCommands, isLegacyHookShape, MIN_RECALL_HOOK_TIMEOUT_SECONDS, type HookCapabilityResult, type WiringOpts } from "./wiring.js";
+import { checkClaudeHookHealth, claudeHookTimeoutSeconds, describeHookGap, installedClaudeHookCommands, isLegacyHookShape, MIN_RECALL_HOOK_TIMEOUT_SECONDS, resolveBinaryOnPath, type HookCapabilityResult, type WiringOpts } from "./wiring.js";
 
 /** The fixed set of `check` names a finding can carry. Closed on purpose: `--json` consumers key off these strings, so a new check is a deliberate, tested addition here rather than a string typed at one call site. One name covers every line a topic prints (`hooks` is a header plus one line per event), and the order is the order the report prints in. */
 export const DOCTOR_CHECKS = ["store", "schema", "integrity", "facts", "embeddings", "dream", "facets", "why", "hints", "scope", "backups", "hooks", "hook-divergence", "launch-time", "wiring"] as const;
@@ -257,22 +258,35 @@ function describeHookHealth(opts: WiringOpts, probe: ProbeBudget): Finding[] {
 
 /** One `doctor` line for `mem dream`, mirroring the embeddings line above. Reported here because both `mem dream` and `mem embed` send fact text off this machine, and their configuration lives in environment variables -- so a URL exported once in a shell profile is otherwise invisible to the person whose facts would be sent. `doctor` is where someone checks what the tool is currently set up to do, and "is anything configured to leave this machine" is the question that most deserves an answer there. Host only, never the URL and never the key: the same rule the request path follows, for the same reason -- `mem doctor` output is the thing users paste into an issue. */
 function describeDream(): Finding[] {
-  let config;
+  let backend;
   try {
-    config = readDreamConfig();
+    backend = resolveDreamBackend({ env: process.env, findOnPath: (name) => resolveBinaryOnPath(name) });
   } catch (error) {
     return [finding("dream", "warn", `dreaming: misconfigured -- ${extractErrorMessage(error)}`)];
   }
-  if (config === null) {
-    return [finding("dream", "ok", `dreaming: off (set ${DREAM_URL_ENV} and ${DREAM_MODEL_ENV} to enable)`)];
+  if (backend === null) {
+    return [
+      finding(
+        "dream",
+        "ok",
+        `dreaming: off -- install and log in to claude or copilot, or set ${DREAM_URL_ENV} and ${DREAM_MODEL_ENV}`
+      ),
+    ];
+  }
+  if (backend.name === "http") {
+    return [
+      finding(
+        "dream",
+        "ok",
+        `dreaming: ${backend.model} via ${backend.provider} -- \`mem dream\` sends fact text to this endpoint`
+      ),
+    ];
   }
   return [
     finding(
       "dream",
       "ok",
-      `dreaming: ${dreamEndpointLabel(config.url)}, model ${config.model}, ` +
-        `api key ${config.apiKey === undefined ? "absent" : "configured"} ` +
-        `-- \`mem dream\` sends fact text to this endpoint`
+      `dreaming: ${backend.name} (${backend.provider}), found on PATH -- \`mem dream\` sends fact text to this CLI`
     ),
   ];
 }
@@ -433,7 +447,7 @@ function inspectStoreFile(dbPath: string, inspect: (db: Database.Database) => St
     const pending = MIGRATIONS.filter((step) => step.version > userVersion).length;
     const checks: Finding[] = [];
     if (pending > 0) {
-      checks.push(finding("schema", "warn", `schema: ${pending} migration${pending === 1 ? "" : "s"} pending (the next write applies them)`));
+      checks.push(finding("schema", "warn", `schema: ${pending} migration${pending === 1 ? "" : "s"} pending (applied the next time a command opens the store)`));
     }
     // quick_check, not integrity_check: it skips the index-content cross-check, so it stays fast on a big store.
     const [first] = db.pragma("quick_check") as { quick_check: string }[];
@@ -508,8 +522,9 @@ export function registerDoctorCommand(program: Command): void {
           const epoch = getEpoch(db);
           const rationale = countRationaleCoverage(db);
           // The same status pair the hint-format recall pool loads (see `--hint-format`'s `listFacts` call): anything else is withheld, so counting it here would overstate what a session can actually receive.
-          const pinnedFacts = countFacts(db, { status: "pinned" });
-          const recallableFacts = countFacts(db, { status: "active" }) + pinnedFacts;
+          const live = countEffectiveLive(db);
+          const pinnedFacts = live.pinned;
+          const recallableFacts = live.active + live.pinned;
           // `last_surfaced_at` outlives the `recall_log` rotation and the log can hold a row a pre-column fact lacks, so the later of the two is the latest recorded surfacing; ISO timestamps compare lexicographically, and the aggregate over both maxima skips a NULL on either side (the scalar two-argument `MAX` would return NULL).
           const latestSurfacing =
             db

@@ -58,7 +58,7 @@ export interface Fact {
   readonly prior_status?: FactStatus | null;
   /** ISO 8601 timestamp of the most recent recall that surfaced this fact, or null/absent if it has never been surfaced (or predates this column). Backing field for `listStaleUnsurfacedFacts`'s stale-supersede eligibility check -- an export that dropped this made a restored, previously in-use fact look never-surfaced, so `mem consolidate --stale --apply` would supersede it on the next run. Optional for the same reason as `status_changed_at`: existing `Fact` literals that predate the column keep typechecking. */
   readonly last_surfaced_at?: string | null;
-  /** The id of the newer fact that holds this one `contested` because it narrows or reverses it (src/narrowing.ts), or null/absent when nothing holds it. Replaces the `prior_status = "contested"` sentinel: only a fact still `contested` or `superseded` keeps it, so a hold lifts when the fact returns to circulation. */
+  /** The id of the newer fact that holds this one `contested` because it narrows or reverses it (src/narrowing.ts), or null/absent when nothing holds it. Replaces the `prior_status = "contested"` sentinel: only a fact still `contested` or `superseded` keeps it, so a hold lifts when the fact returns to circulation; distrustFact is the exception and keeps it on a distrusted import (Ruling 53), where isNarrowingHold reads it only while the row is `contested`. */
   readonly held_by?: string | null;
   /** A reference (a file path, a rule name) to the rule file the user wrote this fact into, or null/absent. A codified fact is never injected -- the rule file already carries it -- and clearing this restores injection. */
   readonly codified_by?: string | null;
@@ -72,6 +72,8 @@ export interface Fact {
   readonly terms_checked_at?: string | null;
   /** Count of repeat sightings of a `pending` fact -- a candidate `mem scan-session`/`mem import --from-md` matched to text this fact already holds, restated in a later session or file pass (`src/capture.ts`'s `recordSighting`). Optional/absent for the same reason as the columns above: existing `Fact` object literals that predate the field keep typechecking; readers should treat a missing value the same as `0`. Evidence for a human reading `mem review`'s pending bucket only -- never read by `mem review --promote`, `resolveContradictions`, or any ground-truth surface, so no number of sightings can promote a `pending` fact on its own. */
   readonly sightings?: number;
+  /** The approval that waives this fact's holds on its approval-bearing fields, or null/absent when no approval was recorded (src/eligibility.ts). */
+  readonly approval: "review" | "import" | null;
 }
 
 /** Three-valued anchor verdict (design principle P3, review finding S1). Produced by evaluating a fact's `anchor` predicate against a root (see src/anchors.ts). Only `affirmed` is ground truth; `unverified` means the anchor could not confirm or deny the proposition (no anchor, missing file, unparseable predicate, non-git root, etc.) and the fact should surface only as a hint-to-verify; `contradicted` means the anchor positively denied the proposition and the fact must be suppressed from ground-truth surfacing and flagged in `review`. NAMING — `contradicted` (this verdict, computed fresh per query, never persisted) is a different mechanism from the persisted `contested` status: see the note on `FactStatus` above. */

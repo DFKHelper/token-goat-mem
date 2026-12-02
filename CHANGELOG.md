@@ -4,9 +4,51 @@ All notable changes to Token-Goat Mem are documented in this file. **This file i
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+### Added
+
+- **`mem dream` uses your installed `claude` or `copilot` CLI when no URL is set.** It names the backend on every run, in text and `--json` output. The README documents local-model setup for Ollama, LM Studio and llama.cpp.
+
 ### Changed
 
-- **The hook sends the memory block once per context window, not on every prompt.** `mem hook user-prompt-submit` sends the block on the first prompt after a session start or a compaction and nothing on the prompts after it, since the block is already in the host's context. A session start, or the PreCompact hook, opens a new window. A session id that is not a plain token keeps the old behaviour of sending it on every prompt.
+- **`mem doctor` names the dreaming backend.** Its `dreaming:` line reports the backend `mem dream` would pick: a URL's model and host, a `claude` or `copilot` CLI found on PATH, or `off` with what to install or set. Only PATH presence is checked, not login state.
+
+- **`mem epoch --gc` counts held rows apart from contradictions.** A row the eligibility gate demotes to `pending` is reported as `held=N`; `contradictions_resolved=N` counts only contradictions. `mem review --promote` prints `<id> stays held as <status>, not promoted` with the hold reason when the gate keeps the row held, instead of `promoted`.
+- **Stored-active rows the gate holds read as pending.** `mem review` lists them in the pending bucket, `mem show` prints their hold reason, and `mem doctor` counts recallable facts without them. `mem doctor` reports a pending migration as `schema: N migration(s) pending (applied the next time a command opens the store)`, since doctor opens the store read-only and runs no migration.
+- **Derived rows from exports made before this version import as pending.** The export trust tag is now version 2 and covers `approved_by`, `why`, `anchor`, `source_ref`, `scope_root`, `captured_at` and `confidence`; `mem import --from-json` keeps a row's approval only when its version-2 tag verifies, so a version-1 export's derived preferences and imperatives land pending for `mem review`.
+- **Previously reviewed derived rows need review again, and legacy unapproved derived preferences show as pending.** There is no backfill: every row written before this version has no approval, so a derived row approved under the old rules is held until `mem review` approves it again, and a legacy unapproved derived preference shows as `pending` in `mem list`/`mem show` even where its stored status still reads `active`.
+- **`mem restore` clears every approval and re-screens the restored rows.** A restored derived preference, or a derived fact whose text reads as an imperative, lands pending until `mem review` approves it again, and a row the injection screen holds lands pending too (for a user row, only through its provenance fields). Each held row writes an `eligibility_held` audit row naming the hold, and the restore writes one `restore` audit row counting the cleared approvals and the held rows.
+- **An unapproved derived fact never displaces a user-sourced or approved fact.** When an unapproved derived fact has a different value from such a fact on the same subject and scope, it is held as `pending` with a hold reason that names the subject. The existing fact is not superseded or contested by it. This applies when contradiction resolution runs, for example `mem epoch --gc`. Duplicate merge (`mem consolidate --apply`) also keeps the trusted fact over an identical unapproved derived copy.
+- **Held facts never join a duplicate cluster.** Duplicate detection clusters live facts only, so a held fact cannot tie live duplicates into one cluster.
+
+- **The hook sends the memory block once per context window, not on every prompt.** The UserPromptSubmit hook sends the block on the first prompt after a session start or a compaction and nothing on the prompts after it, since the block is already in the host's context. A session start, or the PreCompact hook, opens a new window.
+
+- **Changing an approved fact's text, subject, value, kind or source type clears its approval.**
+
+### Fixed
+
+- **A hung host CLI is killed with its whole process tree at `--timeout`, and its output is capped.** `mem dream` kills the `claude` or `copilot` process and its descendants when a call times out, and rejects a call whose stdout passes 1 MiB.
+
+- **A held fact no longer links two projects' facts, and an exported held fact verifies on re-import.** A held fact that matches two project scopes no longer links their facts for contradiction resolution. An exported held fact whose stored status lagged its effective status now verifies when the unchanged export is re-imported.
+- **An explicit restatement of a held derived preference stays live, and `mem list --status` matches the status it prints.** An explicit `mem remember` of the same text, with no source ref, of a stored-`active` derived preference that the gate holds now reaffirms it as a live user-sourced fact instead of holding it pending. `mem list --status` filters on the effective status it prints, and `getGroundTruthFacts` withholds such a row. Consolidation no longer lets an unapproved derived global fact supersede a trusted project fact.
+- **`mem export --status` matches the status each row prints, and a verified import keeps the signed `prior_status`.** A lag-held row now exports under the status it prints, so `--status active` omits it and `--status pending` includes it. An unchanged export of an approved derived preference re-imports with its signed `prior_status` instead of `pending`.
+- **`mem dream` stops the host CLI and its children on Ctrl+C or SIGTERM.** The handlers kill the host CLI's process tree while a call runs, then re-raise the signal so its default action applies.
+- **`mem edit` status changes are written to the audit log.** A status change on a held fact records the held event instead of a plain status change.
+- **Restating a held fact matches the existing row instead of storing a duplicate.** A fact held by the secrets screen stays held.
+- **`mem hook <event>` honors `TOKEN_GOAT_MEM_SKIP_HOOKS` and exits silently, even for an unknown event name.**
+- **A new `audit_log` index on `(event, fact_id)` speeds the held-fact lookup.**
+- **Plain recall shows a fact held by the injection screen as its id and a `held by the injection screen` note in place of its text.**
+- **Every retrieval call must pass the injection screen's hold set, because `RetrievalOptions.screenHeldIds` is a required field.**
+- **When a leftover child holds a host CLI's stdout open after the CLI exits, `mem dream` ends the call at a grace timer and writes a stderr line saying the process tree was asked to stop, and it says so when the tree was not confirmed stopped.**
+
+### Security
+
+- **`mem dream` restricts the tools of the CLI it launches.** `claude` runs with no tools (`--tools ""` and `--safe-mode`). `copilot` runs with `--deny-tool shell`, `--deny-tool write` and `--deny-tool url`, plus `--no-custom-instructions` and `--disable-builtin-mcps`.
+- **`mem dream` removes `COPILOT_ALLOW_ALL` from the launched CLI's environment.** The child inherits no allow-all setting from the parent and runs with `TOKEN_GOAT_MEM_SKIP_HOOKS=1` set.
+- **`mem dream` writes its destination to stderr.** The line reads `mem dream: facts may be sent to <provider> (<name>)`.
+- **An `http://` `TOKEN_GOAT_MEM_DREAM_URL` is refused unless its host is loopback.** Loopback means `localhost`, `127.0.0.0/8` or `::1`.
+- **The URL backend caps the reply body it reads and cancels the body of an error response.**
 
 ## [0.6.0] - 2026-10-21
 

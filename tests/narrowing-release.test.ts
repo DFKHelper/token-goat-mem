@@ -63,7 +63,7 @@ function stateOf(id: string): Fact | undefined {
 
 async function recalledIds(): Promise<string[]> {
   const facts = withStore((db) => listFacts(db, { status: ["active", "pinned", "contested"] }));
-  const outcome = await retrieve(facts, { query: "smallest model for every task", root: home, hintFormat: true });
+  const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "smallest model for every task", root: home, hintFormat: true });
   return outcome.results.map((result) => result.fact.id);
 }
 
@@ -219,7 +219,7 @@ describe("B3: a hold needs the holder's recall scope to cover the held fact's", 
     expect(stateOf(old.id)?.status).toBe("active");
     expect(stateOf(middle.id)?.status).toBe("active");
     const facts = withStore((db) => listFacts(db, { status: ["active", "pinned", "contested"] }));
-    const outcome = await retrieve(facts, { query: "smallest model for every task", root: CHECKOUT_A, hintFormat: true });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "smallest model for every task", root: CHECKOUT_A, hintFormat: true });
     expect(outcome.results.map((result) => result.fact.id)).toContain(old.id);
   });
 
@@ -308,7 +308,7 @@ describe("a hold survives export, import into a fresh store and an audit GC past
     try {
       vi.stubEnv("TOKEN_GOAT_MEM_HOME", fresh);
       withStore((db) => {
-        const result = importFromJson(db, { path: file, root: home, trust: true });
+        const result = importFromJson(db, { path: file, root: home, trust: "trust-file" });
         expect(JSON.stringify(result.outcomes)).not.toContain("skipped");
         db.prepare("UPDATE audit_log SET created_at = '2025-01-01T00:00:00.000Z'").run();
       });
@@ -415,9 +415,9 @@ describe("F2: a hold is withheld only where its holder is recalled too (HAND-DER
     hold(held.id, holder.id);
     const facts = withStore((db) => listFacts(db, { status: ["active", "pinned", "contested"] }));
     const query = "smallest model for every task";
-    const elsewhere = await retrieve(facts, { query, root: OTHER_ROOT, restrictToRoot: true, hintFormat: true });
+    const elsewhere = await retrieve(facts, { screenHeldIds: new Set<string>(), query, root: OTHER_ROOT, restrictToRoot: true, hintFormat: true });
     expect(elsewhere.results.map((result) => result.fact.id)).toContain(held.id);
-    const there = await retrieve(facts, { query, root: HELD_ROOT, restrictToRoot: true, hintFormat: true });
+    const there = await retrieve(facts, { screenHeldIds: new Set<string>(), query, root: HELD_ROOT, restrictToRoot: true, hintFormat: true });
     expect(there.results.map((result) => result.fact.id)).toContain(holder.id);
     expect(there.results.map((result) => result.fact.id)).not.toContain(held.id);
   });

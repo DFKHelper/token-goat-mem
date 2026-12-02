@@ -1,12 +1,13 @@
 /** End-to-end CLI tests for moving facts in and out: import from markdown and JSON, and export. Each test gets an isolated `TOKEN_GOAT_MEM_HOME` (a fresh temp dir), re-applied per test so facts written by one test can never leak into another. */
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractRememberedId, runCli } from "./support/cli.js";
 import { resolveDbPath } from "../src/db.js";
-import { insertFact, markFactsSurfaced, openStorage, setFactStatus } from "../src/storage.js";
+import { EXPORT_TRUST_KEY_FILE } from "../src/exportTrust.js";
+import { approveFact, insertFact, insertScreenedFact, markFactsSurfaced, openStorage, setFactStatus } from "../src/storage.js";
 
 
 let home: string;
@@ -230,6 +231,32 @@ interface ExportEnvelope {
 }
 
 describe("mem export", () => {
+  it("filters on the status each row prints, so a lag-held row exports as pending, not as its stored active", async () => {
+    const live = await runCli(["remember", "uses pnpm not npm", "--kind", "preference"]);
+    const liveId = extractRememberedId(live);
+    const store = openStorage(resolveDbPath());
+    let heldId = "";
+    try {
+      heldId = insertFact(store, {
+        text: "Always run the formatter before committing.",
+        kind: "preference",
+        scope: "global",
+        source_type: "derived",
+        status: "pending",
+      }).id;
+      setFactStatus(store, heldId, "active");
+    } finally {
+      store.close();
+    }
+
+    const active = JSON.parse((await runCli(["export", "--status", "active"])).stdout) as ExportEnvelope;
+    expect(active.facts.map((fact) => fact.id)).toContain(liveId);
+    expect(active.facts.map((fact) => fact.id)).not.toContain(heldId);
+
+    const pending = JSON.parse((await runCli(["export", "--status", "pending"])).stdout) as ExportEnvelope;
+    expect(pending.facts.find((fact) => fact.id === heldId)?.status).toBe("pending");
+  });
+
   it("exports schemaVersion 1, a valid exportedAt, and every seeded fact across statuses", async () => {
     const remembered = await runCli([
       "remember",
@@ -502,6 +529,26 @@ describe("mem import --from-json (full-fidelity round-trip)", () => {
         rmSync(exportDir, { recursive: true, force: true });
       }
     }
+  });
+
+  it("records approval import on a verified derived row imported with --trust", async () => {
+    const store = openStorage(resolveDbPath());
+    const fact = insertScreenedFact(store, { text: "Prefer tabs over spaces in the build script.", kind: "preference", scope: "global", source_type: "derived", status: "active" });
+    approveFact(store, fact.id, "review");
+    store.close();
+    const exported = await runCli(["export"]);
+    const exportDir = mkdtempSync(join(tmpdir(), "tg-import-approval-"));
+    onTestFinished(() => rmSync(exportDir, { recursive: true, force: true }));
+    const exportPath = join(exportDir, "export.json");
+    writeFileSync(exportPath, exported.stdout);
+    const target = mkdtempSync(join(tmpdir(), "tg-import-approval-home-"));
+    onTestFinished(() => rmSync(target, { recursive: true, force: true }));
+    copyFileSync(join(home, EXPORT_TRUST_KEY_FILE), join(target, EXPORT_TRUST_KEY_FILE));
+    vi.stubEnv("TOKEN_GOAT_MEM_HOME", target);
+    const imported = await runCli(["import", "--from-json", exportPath, "--trust"]);
+    expect(imported.exitCode).toBe(0);
+    const shown = JSON.parse((await runCli(["show", fact.id, "--json"])).stdout) as { fact: { approved_by: string | null } };
+    expect(shown.fact.approved_by).toBe("import");
   });
 
   it("round-trips a fact -- including id, status, confidence, and captured_at -- into a fresh store", async () => {
@@ -1038,5 +1085,28 @@ describe("import --from-md --captured-at", () => {
     const output = `${result.stdout}${result.stderr}`;
     expect(output).toContain("future");
     expect(output.match(/^mem: /gmu)).toHaveLength(1);
+  });
+});
+
+describe("lag-held export round trip", () => {
+  it("a lag-held row's export tag verifies after an unchanged round trip", async () => {
+    const db = openStorage(resolveDbPath());
+    const row = insertFact(db, { text: "the package manager for this repo is pnpm", kind: "preference", scope: "global", source_type: "derived" });
+    setFactStatus(db, row.id, "active");
+    db.close();
+    const exported = await runCli(["export"]);
+    const exportDir = mkdtempSync(join(tmpdir(), "tg-export-"));
+    onTestFinished(() => rmSync(exportDir, { recursive: true, force: true }));
+    const exportPath = join(exportDir, "export.json");
+    writeFileSync(exportPath, exported.stdout);
+    const target = mkdtempSync(join(tmpdir(), "tg-import-home-"));
+    onTestFinished(() => rmSync(target, { recursive: true, force: true }));
+    copyFileSync(join(home, EXPORT_TRUST_KEY_FILE), join(target, EXPORT_TRUST_KEY_FILE));
+    vi.stubEnv("TOKEN_GOAT_MEM_HOME", target);
+    const imported = await runCli(["import", "--from-json", exportPath]);
+    expect(imported.exitCode).toBe(0);
+    expect(`${imported.stdout}${imported.stderr}`).not.toMatch(/[1-9]\d* of \d+ imported row\(s\) carried no trust tag/u);
+    const listed = JSON.parse((await runCli(["list", "--status", "pending", "--json"])).stdout) as { facts: { text: string }[] };
+    expect(listed.facts.map((fact) => fact.text)).toContain("the package manager for this repo is pnpm");
   });
 });

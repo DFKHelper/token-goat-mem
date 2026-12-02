@@ -1,4 +1,4 @@
-// Source guard at the injection-screen chokepoint (mem7 fixN, ruling 112). Every write in src/ that puts a fact into circulation (status active or pinned) or writes its text, why or anchor must sit in a function that calls injectionHoldFor or reinstatementStatus, or be counted on ALLOW_LIST with a reason. Read with the TypeScript parser, so comments and strings never count as code. Fail closed where the scanner can tell: a status or patch it cannot resolve to a literal counts as a write. Blind spots, stated: a fact row built without a spread and with a computed status, and a write reached only through a helper not named in STATUS_SETTERS or WRITE_FUNCTIONS, are invisible here.
+// Source guard at the injection-screen chokepoint (mem7 fixN, ruling 112). Every write in src/ that puts a fact into circulation (status active or pinned) or writes its text, why or anchor must sit in a function that calls a CHOKEPOINT_CALLS predicate, or be counted on ALLOW_LIST with a reason. Read with the TypeScript parser, so comments and strings never count as code. Fail closed where the scanner can tell: a status or patch it cannot resolve to a literal counts as a write. Blind spots, stated: a fact row built without a spread and with a computed status, and a write reached only through a helper not named in STATUS_SETTERS or WRITE_FUNCTIONS, are invisible here.
 import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import ts from "typescript";
 const SRC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
 /** The chokepoint predicates of ruling 112: a write site's function must call one of them. */
-const CHOKEPOINT_CALLS: ReadonlySet<string> = new Set(["injectionHoldFor", "holdReasonFor", "reinstatementStatus", "editHoldFor"]);
+const CHOKEPOINT_CALLS: ReadonlySet<string> = new Set(["holdReasonFor", "editHoldFor", "liveStatusFor"]);
 
 /** Helpers that set a fact's status, with the index of their status argument. */
 const STATUS_SETTERS: ReadonlyMap<string, number> = new Map([
@@ -47,15 +47,21 @@ const ALLOW_LIST: readonly { readonly site: string; readonly count: number; read
   { site: "cli.ts::buildProgram::status-call", count: 1, reason: "user-only: mem pin pins only a fact the gate in cli.ts::buildProgram already admitted as active or pinned" },
   { site: "cli.ts::buildProgram::update-patch", count: 1, reason: "user-only: mem edit (a user act) writes through updateFact, which screens via editHoldFor (storage.ts::updateFact)" },
   { site: "probeSpawn.ts::parseHelperResult::object-status", count: 1, reason: "not a fact: the status is a probe helper's process exit code (probeSpawn.ts::parseHelperResult)" },
-  { site: "reviewActions.ts::setStatusWithAudit::status-call", count: 1, reason: "user acts: its src/cli.ts callers are mem forget, mem pin and mem review (cli.ts::buildProgram); reconcileContradictions (reviewActions.ts::reconcileContradictions) is automated, not a user act, and is covered by reinstatementStatus" },
   { site: "reviewActions.ts::promotePending::status-call", count: 3, reason: "human review: mem review --promote (cli.ts::buildProgram), an explicit user act on a pending or contested fact" },
   { site: "reviewActions.ts::promotePending::update-patch", count: 1, reason: "human review: the promotion key is written through updateFact, which screens subject and value via editHoldFor" },
   { site: "reviewActions.ts::undoReject::status-call", count: 1, reason: "restore: mem review --undo (a user act) returns a rejected fact to the status its review_reject audit row recorded, or to prior_status (then pending) for a row written before that marker" },
-  { site: "storage.ts::reaffirmFact::sql", count: 4, reason: "restatement: callers are capture.ts::captureExplicit, which checks injectionHoldFor before a restatement (a user source skips it); the sets in storage.ts::reaffirmFact write only anchor, source_ref (screened since ruling 114), why and source_type" },
+  { site: "storage.ts::reaffirmFact::sql", count: 4, reason: "restatement: callers are capture.ts::captureExplicit, which checks eligibilityOf on the restated candidate before a restatement (a user source skips it); the sets in storage.ts::reaffirmFact write only anchor, source_ref (screened since ruling 114), why and source_type" },
+  { site: "contradiction.ts::releaseLapsedHoldsIn::object-status", count: 1, reason: "read-time: an in-memory copy of a held row for recall; nothing is written here, the persisted release is narrowing.ts::releaseLapsedHolds" },
+  { site: "contradiction.ts::applyContradictionUpdates::object-status", count: 1, reason: "in-memory: returns copies of the facts with the given statuses applied; the persisted write is transitions.ts::reconcileContradictions through setStatusWithAudit" },
+  { site: "narrowing.ts::releaseLapsedHolds::object-status", count: 1, reason: "in-memory: the held row as it would read if active, used only to re-judge its pair; nothing is written from this object" },
+  { site: "narrowing.ts::releaseLapsedHolds::status-call", count: 1, reason: "system release: setStatusWithAudit returns the held row to its pre-hold status (reinstatedStatus); the gate holds it again if it is ineligible" },
+  { site: "transitions.ts::reconcileContradictions::status-call", count: 1, reason: "reconcile: each detection update lands through setStatusWithAudit, the gate applied per row, inside one BEGIN IMMEDIATE transaction" },
   { site: "storage.ts::buildFactFilterClause::sql", count: 1, reason: "read: a WHERE fragment for storage.ts::listFacts and storage.ts::countFacts, both SELECTs; no write" },
-  { site: "storage.ts::insertFact::sql", count: 1, reason: "primitive: the only caller is storage.ts::insertScreenedFact, which runs screenOnInsert first" },
-  { site: "storage.ts::insertScreenedFact::insert", count: 1, reason: "screened: storage.ts::screenOnInsert applies holdReasonFor or uncoveredFieldHold before this insert" },
-  { site: "storage.ts::setFactStatus::sql", count: 1, reason: "primitive: callers capture.ts::captureExplicit (after its injectionHoldFor check), narrowing.ts::holdNarrowed, narrowing.ts::releaseLapsedHolds and reviewActions.ts::setStatusWithAudit" },
+  { site: "storage.ts::insertScreenedFact::insert", count: 1, reason: "screened: storage.ts::insertFact applies liveStatusFor to the candidate before the row is written, and insertScreenedFact then records the eligibilityOf hold" },
+  { site: "capture.ts::captureExplicit::object-status", count: 1, reason: "request: the NewFact captureExplicit builds asks for active; storage.ts::insertFact applies liveStatusFor before the row is written" },
+  { site: "capture.ts::promoteRestatedRow::status-call", count: 1, reason: "gated: its only caller, capture.ts::captureExplicit, judges the restated candidate by eligibilityOf and returns early when held; transitions.ts::setStatusWithAudit applies liveStatusFor to the requested active" },
+  { site: "exportImport.ts::approveImported::status-call", count: 1, reason: "gated: the landing status goes through transitions.ts::setStatusWithAudit, which applies liveStatusFor, and is written only when liveStatusFor(approved, requested) equals requested" },
+  { site: "storage.ts::setFactStatus::sql", count: 1, reason: "primitive: its callers are transitions.ts::setStatusWithAudit and storage.ts::updateFact, which gates the status first" },
 ];
 
 type SiteKind = "status-call" | "update-patch" | "insert" | "object-status" | "sql";
@@ -237,7 +243,7 @@ function mentionsDecision(node: ts.Node, tainted: ReadonlySet<string>, aliases: 
   return ts.forEachChild(node, (child) => (mentionsDecision(child, tainted, aliases) ? true : undefined)) === true;
 }
 
-/** The names a function binds to a decision, transitively: `const hold = injectionHoldFor(f)`, then `const demote = hold !== null`. */
+/** The names a function binds to a decision, transitively: `const hold = holdReasonFor(f)`, then `const demote = hold !== null`. */
 function taintedNames(owner: ts.Node, aliases: ReadonlyMap<string, string>): ReadonlySet<string> {
   const bindings: { name: string; initializer: ts.Expression }[] = [];
   const collect = (node: ts.Node): void => {
@@ -547,6 +553,11 @@ describe("the injection chokepoint guard (ruling 112)", () => {
   it("a planted cite to a symbol the file does not declare is reported", () => {
     expect(missingCites("see storage.ts::noSuchSymbolHere and storage.ts::updateFact")).toEqual(["storage.ts::noSuchSymbolHere"]);
   });
+
+  it("every CHOKEPOINT_CALLS name is declared in a src file, so a rename cannot blind the guard", () => {
+    const declared = new Set(sourceFiles().flatMap((path) => [...declaredNamesIn(path)]));
+    expect([...CHOKEPOINT_CALLS].filter((name) => !declared.has(name))).toEqual([]);
+  });
 });
 
 /** The names each src file declares, parsed once per file. */
@@ -586,7 +597,9 @@ function missingCites(reason: string): string[] {
 /** Negative controls: each shape the guard claims to see is caught, and each shape it claims to clear is not. `bites` is the offender count. */
 const FIXTURES: readonly { readonly label: string; readonly source: string; readonly bites: number }[] = [
   { label: "an unscreened active status write", source: 'function bad(db: Db) { setFactStatus(db, "id", "active"); }', bites: 1 },
-  { label: "the same write behind injectionHoldFor", source: 'function good(db: Db, f: Fact) { if (injectionHoldFor(f) !== null) return; setFactStatus(db, "id", "active"); }', bites: 0 },
+  { label: "the same write behind holdReasonFor", source: 'function good(db: Db, f: Fact) { if (holdReasonFor(f) !== null) return; setFactStatus(db, "id", "active"); }', bites: 0 },
+  { label: "a status write consuming liveStatusFor", source: 'function go(db: Db, f: Fact) { const landed = liveStatusFor(f, "active"); setFactStatus(db, f.id, landed); }', bites: 0 },
+  { label: "a literal status write beside an unused liveStatusFor", source: 'function go(db: Db, f: Fact) { liveStatusFor(f, "active"); setFactStatus(db, f.id, "active"); }', bites: 1 },
   { label: "a non-literal status argument", source: "function unknown(db: Db, s: FactStatus) { setFactStatus(db, \"id\", s); }", bites: 1 },
   { label: "an inert status literal", source: 'function park(db: Db) { setFactStatus(db, "id", "superseded"); }', bites: 0 },
   { label: "a status filter in a call argument", source: 'function list(db: Db) { return listFacts(db, { status: "active" }); }', bites: 0 },
@@ -600,11 +613,11 @@ const FIXTURES: readonly { readonly label: string; readonly source: string; read
   { label: "an updateFact embedding-only patch", source: 'function vector(db: Db, v: number[]) { updateFact(db, "id", { embedding: v }); }', bites: 0 },
   { label: "a raw insert", source: "function seed(db: Db, row: NewFact) { insertFact(db, row); }", bites: 1 },
   { label: "a screened insert", source: "function seed(db: Db, row: NewFact) { insertScreenedFact(db, row); }", bites: 0 },
-  { label: "a revive arrow in an object literal beside a screen in the file", source: 'export const ops = { revive: (db: Db, id: string) => setFactStatus(db, id, "active") };\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
-  { label: "a class-field arrow with a status write beside a screen", source: 'class Ops { revive = (db: Db, id: string) => setFactStatus(db, id, "active"); }\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
-  { label: "an aliased status setter", source: 'import { setFactStatus as activate } from "./storage.js";\nfunction go(db: Db, id: string) { activate(db, id, "active"); }\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
-  { label: "a screen result discarded with void", source: 'function drop(db: Db, f: Fact) { void injectionHoldFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
-  { label: "a screen result left as a bare statement", source: 'function drop(db: Db, f: Fact) { injectionHoldFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a revive arrow in an object literal beside a screen in the file", source: 'export const ops = { revive: (db: Db, id: string) => setFactStatus(db, id, "active") };\nfunction screen(f: Fact) { return holdReasonFor(f); }', bites: 1 },
+  { label: "a class-field arrow with a status write beside a screen", source: 'class Ops { revive = (db: Db, id: string) => setFactStatus(db, id, "active"); }\nfunction screen(f: Fact) { return holdReasonFor(f); }', bites: 1 },
+  { label: "an aliased status setter", source: 'import { setFactStatus as activate } from "./storage.js";\nfunction go(db: Db, id: string) { activate(db, id, "active"); }\nfunction screen(f: Fact) { return holdReasonFor(f); }', bites: 1 },
+  { label: "a screen result discarded with void", source: 'function drop(db: Db, f: Fact) { void holdReasonFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a screen result left as a bare statement", source: 'function drop(db: Db, f: Fact) { holdReasonFor(f); setFactStatus(db, f.id, "active"); }', bites: 1 },
   { label: "a status write that calls no screen", source: 'function lift(db: Db, id: string) { setFactStatus(db, id, "active"); }', bites: 1 },
   { label: "a quoted-table raw SQL status write", source: 'function raw(db: Db) { db.prepare(\'UPDATE "facts" SET status = ? WHERE id = ?\'); }', bites: 1 },
   { label: "a concatenated raw SQL status write", source: 'function raw(db: Db) { db.prepare("UPDATE facts " + "SET status = ? WHERE id = ?"); }', bites: 1 },
@@ -614,23 +627,23 @@ const FIXTURES: readonly { readonly label: string; readonly source: string; read
   { label: "an updateFact value write", source: 'function edit(db: Db, v: string) { updateFact(db, "id", { value: v }); }', bites: 1 },
   { label: "a const SQL head joined to a literal", source: 'function raw(db: Db) { const head = "UPDATE facts "; db.prepare(head + "SET status = ? WHERE id = ?"); }', bites: 1 },
   { label: "an array of SQL parts joined", source: 'function raw(db: Db) { db.prepare(["UPDATE facts", "SET status = ? WHERE id = ?"].join(" ")); }', bites: 1 },
-  { label: "a memo-wrapped arrow revive beside a screen", source: 'export const lift = memo((db: Db, id: string) => setFactStatus(db, id, "active"));\nfunction screen(f: Fact) { return injectionHoldFor(f); }', bites: 1 },
-  { label: "a screen result read by an unrelated branch", source: 'function drop(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold) log(); setFactStatus(db, f.id, "active"); }', bites: 1 },
-  { label: "a write inside a branch on the screen result", source: 'function good(db: Db, f: Fact) { if (!injectionHoldFor(f)) setFactStatus(db, f.id, "active"); }', bites: 0 },
-  { label: "a status argument computed from the screen result", source: 'function good(db: Db, f: Fact) { const hold = injectionHoldFor(f); setFactStatus(db, f.id, hold === null ? "active" : "pending"); }', bites: 0 },
-  { label: "a status write under a disjunction with a held result", source: 'function revive(db: Db, f: Fact, force: boolean) { const hold = injectionHoldFor(f); if (force || hold === null) setFactStatus(db, f.id, "active"); }', bites: 1 },
-  { label: "a status write under a clear result and a dry-run guard", source: 'function revive(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a memo-wrapped arrow revive beside a screen", source: 'export const lift = memo((db: Db, id: string) => setFactStatus(db, id, "active"));\nfunction screen(f: Fact) { return holdReasonFor(f); }', bites: 1 },
+  { label: "a screen result read by an unrelated branch", source: 'function drop(db: Db, f: Fact) { const hold = holdReasonFor(f); if (hold) log(); setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a write inside a branch on the screen result", source: 'function good(db: Db, f: Fact) { if (!holdReasonFor(f)) setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a status argument computed from the screen result", source: 'function good(db: Db, f: Fact) { const hold = holdReasonFor(f); setFactStatus(db, f.id, hold === null ? "active" : "pending"); }', bites: 0 },
+  { label: "a status write under a disjunction with a held result", source: 'function revive(db: Db, f: Fact, force: boolean) { const hold = holdReasonFor(f); if (force || hold === null) setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a status write under a clear result and a dry-run guard", source: 'function revive(db: Db, f: Fact, dryRun: boolean) { const hold = holdReasonFor(f); if (hold === null && !dryRun) setFactStatus(db, f.id, "active"); }', bites: 0 },
   { label: "a SQL write from an array const joined by join", source: 'function raw(db: Db) { const parts = ["UPDATE facts", "SET status = ? WHERE id = ?"]; db.prepare(parts.join(" ")); }', bites: 1 },
-  { label: "the array-const SQL write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); const parts = ["UPDATE facts", "SET status = ? WHERE id = ?"]; if (hold === null && !dryRun) db.prepare(parts.join(" ")); }', bites: 0 },
+  { label: "the array-const SQL write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = holdReasonFor(f); const parts = ["UPDATE facts", "SET status = ? WHERE id = ?"]; if (hold === null && !dryRun) db.prepare(parts.join(" ")); }', bites: 0 },
   { label: "a raw SQL write to source_ref", source: 'function raw(db: Db) { db.prepare("UPDATE facts SET source_ref = ? WHERE id = ?"); }', bites: 1 },
-  { label: "a source_ref write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) db.prepare("UPDATE facts SET source_ref = ? WHERE id = ?"); }', bites: 0 },
+  { label: "a source_ref write under a clear result", source: 'function raw(db: Db, f: Fact, dryRun: boolean) { const hold = holdReasonFor(f); if (hold === null && !dryRun) db.prepare("UPDATE facts SET source_ref = ? WHERE id = ?"); }', bites: 0 },
   { label: "an updateFact patch with a sourceRef key", source: 'function edit(db: Db, ref: string) { updateFact(db, "id", { sourceRef: ref }); }', bites: 1 },
-  { label: "an updateFact sourceRef patch under a clear result", source: 'function edit(db: Db, f: Fact, ref: string, dryRun: boolean) { const hold = injectionHoldFor(f); if (hold === null && !dryRun) updateFact(db, "id", { sourceRef: ref }); }', bites: 0 },
-  { label: "a status write after an exit on a conjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = injectionHoldFor(f); if (hold !== null && extra) return; setFactStatus(db, f.id, "active"); }', bites: 1 },
-  { label: "a status write after an exit on a disjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = injectionHoldFor(f); if (hold !== null || extra) return; setFactStatus(db, f.id, "active"); }', bites: 0 },
-  { label: "a status write in an else arm that runs on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold === null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 1 },
-  { label: "a status write in an else arm that runs only on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold !== null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 0 },
-  { label: "a status write in a then arm that runs on a held result", source: 'function revive(db: Db, f: Fact) { const hold = injectionHoldFor(f); if (hold !== null) setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "an updateFact sourceRef patch under a clear result", source: 'function edit(db: Db, f: Fact, ref: string, dryRun: boolean) { const hold = holdReasonFor(f); if (hold === null && !dryRun) updateFact(db, "id", { sourceRef: ref }); }', bites: 0 },
+  { label: "a status write after an exit on a conjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = holdReasonFor(f); if (hold !== null && extra) return; setFactStatus(db, f.id, "active"); }', bites: 1 },
+  { label: "a status write after an exit on a disjunction with a held result", source: 'function exitOnHold(db: Db, f: Fact, extra: boolean) { const hold = holdReasonFor(f); if (hold !== null || extra) return; setFactStatus(db, f.id, "active"); }', bites: 0 },
+  { label: "a status write in an else arm that runs on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = holdReasonFor(f); if (hold === null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 1 },
+  { label: "a status write in an else arm that runs only on a clear result", source: 'function revive(db: Db, f: Fact) { const hold = holdReasonFor(f); if (hold !== null) {} else { setFactStatus(db, f.id, "active"); } }', bites: 0 },
+  { label: "a status write in a then arm that runs on a held result", source: 'function revive(db: Db, f: Fact) { const hold = holdReasonFor(f); if (hold !== null) setFactStatus(db, f.id, "active"); }', bites: 1 },
 ];
 
 describe("the guard bites on each shape it claims to see", () => {

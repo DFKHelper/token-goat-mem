@@ -28,7 +28,7 @@ afterEach(() => {
 async function injectedIds(): Promise<string[]> {
   const db = openStorage(resolveDbPath());
   try {
-    const outcome = await retrieve(listFacts(db, { status: ["active", "pinned"] }), { query: "marmot", root: home });
+    const outcome = await retrieve(listFacts(db, { status: ["active", "pinned"] }), { screenHeldIds: new Set<string>(), query: "marmot", root: home });
     return outcome.results.map((result) => result.fact.id);
   } finally {
     db.close();
@@ -117,7 +117,7 @@ describe("importing held_by", () => {
   it("drops a held_by naming an id the target store lacks, and says so", () => {
     const db = openStorage(resolveDbPath());
     try {
-      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, MISSING)]), root: home, trust: true });
+      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, MISSING)]), root: home, trust: "trust-file" });
       const outcome = result.outcomes[0];
       expect(outcome?.status === "imported" ? outcome.droppedHeldBy : undefined).toBe(MISSING);
       expect(getFactById(db, OLDER)?.held_by ?? null).toBeNull();
@@ -130,7 +130,7 @@ describe("importing held_by", () => {
     const db = openStorage(resolveDbPath());
     try {
       const newer = { ...heldRow(NEWER, OLDER), status: "active", prior_status: null, held_by: null };
-      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, NEWER), newer]), root: home, trust: true });
+      const result = importFromJson(db, { path: writeEnvelope([heldRow(OLDER, NEWER), newer]), root: home, trust: "trust-file" });
       expect(result.outcomes.every((outcome) => outcome.status === "imported" && outcome.droppedHeldBy === undefined)).toBe(true);
       expect(getFactById(db, OLDER)?.held_by).toBe(NEWER);
     } finally {

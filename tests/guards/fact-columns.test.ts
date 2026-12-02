@@ -2,7 +2,9 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
+import { FACT_COLUMNS } from "../../src/storage.js";
 import { parseFactColumns } from "../support/factColumns.js";
+import { stripComments } from "../support/stripComments.js";
 
 const src = (name: string): string => readFileSync(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
@@ -21,7 +23,7 @@ function factFieldFor(column: string, factInterface: string): string {
 function factInterfaceBody(): string {
   const body = /export interface Fact \{([\s\S]*?)\n\}/u.exec(src("types.ts"))?.[1] ?? "";
   expect(body, "could not find the Fact interface in src/types.ts").not.toBe("");
-  return body.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/\/\/.*/gu, "");
+  return stripComments(body);
 }
 
 describe("guard: a new facts column reaches every hand-maintained list", () => {
@@ -37,18 +39,18 @@ describe("guard: a new facts column reaches every hand-maintained list", () => {
     }
   });
 
-  it("is selected by the seam's own SELECT and mapped onto the Fact it returns", () => {
-    // Deliberate omissions: the hook path has no reader for these, and `embedding` is appended conditionally by the same SELECT because pulling the blob on a path that runs at every prompt costs more than it returns when no embedding backend is configured. `sightings` joins this set for the same reason `terms_checked_at` is already in it: the hook path (`--hint-format`) only ever surfaces ground truth (active/pinned), and `sightings` exists solely to help a human weigh a `pending` fact in `mem review` -- a status the hook path never reads at all. `text_hash` is a storage-internal dedup key derived from `text`; the Fact interface carries no field for it and no hook-path reader wants it. held_by is only ever set on a contested fact and the hook path reads active and pinned rows only; the captured_* columns have no hook-path reader until the capture-context task populates them.
-    const notNeededOnHookPath = new Set(["epoch", "status_changed_at", "last_surfaced_at", "embedding", "terms_checked_at", "sightings", "text_hash", "held_by", "captured_host", "captured_model", "captured_project"]);
-    const seam = src("integration-seam.ts");
-    const select = /SELECT id, text[\s\S]*?FROM facts/u.exec(seam)?.[0] ?? "";
-    expect(select).not.toBe("");
+  it("is selected by the shared FACT_COLUMNS list and mapped onto the Fact rowToFact returns", () => {
+    // Not selected by default: `embedding` (appended only when a caller compares vectors, so the hook path never pulls the blob) and `text_hash` (a storage-internal dedup key with no Fact field).
+    const notSelectedByDefault = new Set(["embedding", "text_hash"]);
+    const selectList = FACT_COLUMNS.split(",").map((item) => item.trim());
+    const rowMapper = /export function rowToFact[\s\S]*?\n\}/u.exec(src("storage.ts"))?.[0] ?? "";
+    expect(rowMapper).not.toBe("");
     for (const column of columns) {
-      if (notNeededOnHookPath.has(column)) {
+      if (notSelectedByDefault.has(column)) {
         continue;
       }
-      expect(select, `the seam's SELECT omits ${column}; it will read as absent on the hook path only`).toContain(column);
-      expect(seam, `the seam selects ${column} but toFact never puts it on the Fact`).toContain(`${fieldFor(column)}:`);
+      expect(selectList, `FACT_COLUMNS omits ${column}; it will read as absent on every reader that uses it`).toContain(column);
+      expect(rowMapper, `rowToFact never puts ${column} on the Fact`).toContain(`${fieldFor(column)}:`);
     }
   });
 
@@ -75,6 +77,8 @@ describe("guard: a new facts column reaches every hand-maintained list", () => {
       "captured_host",
       "captured_model",
       "captured_project",
+      // Written only by approveFact (a review or import decision); a user edit that changes an approval-bearing field clears it in storage instead.
+      "approval",
     ]);
     const editable = /const EDITABLE_FACT_FIELDS = \[([^\]]*)\]/u.exec(src("cli.ts"))?.[1] ?? "";
     expect(editable).not.toBe("");

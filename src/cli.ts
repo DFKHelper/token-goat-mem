@@ -27,19 +27,13 @@ import { registerBackupCommands } from "./backupCommands.js";
 import { registerDoctorCommand } from "./doctor.js";
 import { createProbeBudget, wiringHomeFromEnv } from "./doctorWiring.js";
 import { registerHookCommand } from "./hookCommand.js";
-import { INJECTION_HOLD_EVENT } from "./injectionScreen.js";
 import { appendHookOutcome } from "./hookOutcomes.js";
 import { registerReflectCommand } from "./reflect.js";
 import { findRelatedFacts, type RelatedFact } from "./related.js";
 import { formatAuditLine, registerLogCommand } from "./timeline.js";
-import {
-  promotePending,
-  reconcileContradictions,
-  releaseStaleNarrowingHolds,
-  rejectPending,
-  setStatusWithAudit,
-  undoReject,
-} from "./reviewActions.js";
+import { promotePending, releaseStaleNarrowingHolds, rejectPending, undoReject } from "./reviewActions.js";
+import { reconcileContradictions, setStatusWithAudit } from "./transitions.js";
+import { eligibilityOf, holdReasons, isLagHeld, isLiveFact, liveStatusFor } from "./eligibility.js";
 import {
   assertNonNegativeFlag,
   assertTranscriptReadable,
@@ -68,8 +62,9 @@ import {
   DREAM_API_KEY_ENV,
   DREAM_MODEL_ENV,
   DREAM_URL_ENV,
-  readDreamConfig,
 } from "./dream.js";
+import { resolveDreamBackend } from "./dreamBackend.js";
+import { hooksSkipped } from "./hookGuard.js";
 import { findNarrowingPairs, formatNarrowingPairs } from "./narrowing.js";
 import {
   DEFAULT_DUPLICATE_THRESHOLD,
@@ -80,6 +75,8 @@ import {
   findGraphStaleFacts,
   findRelatedFactPairs,
   findStaleFacts,
+  crossScopePairStillValid,
+  pairStillValid,
   staleCutoff,
   type CrossProjectDuplicateGroup,
   type CrossScopeDuplicate,
@@ -112,7 +109,7 @@ import {
   readEmbeddingConfig,
   resolveConfiguredEmbeddingBackend,
 } from "./embeddings.js";
-import { importFromJson, JSON_EXPORT_SCHEMA_VERSION, planImportFromJson } from "./exportImport.js";
+import { importFromJson, JSON_EXPORT_SCHEMA_VERSION, planImportFromJson, type ImportTrust } from "./exportImport.js";
 import { loadExportTrustKey, trustFieldsFor } from "./exportTrust.js";
 import { ZERO_WIDTH_SPACE } from "./hiddenCodePoints.js";
 import { checkCodifiedBy, escapeForTerminal } from "./storedValues.js";
@@ -123,6 +120,7 @@ import {
   claudeHookEventsFor,
   describeHookGap,
   getToolWiring,
+  resolveBinaryOnPath,
   TOOL_NAMES,
   WiringUserUnsupportedError,
   type ClaudeHookHealth,
@@ -163,10 +161,8 @@ import {
   deleteRecallLogOlderThan,
   deleteSourcesOlderThan,
   getEmbeddingMeta,
-  isApprovedByReview,
   getEntityKeysByFact,
   getEntityOverlapForQuery,
-  editHoldFor,
   newEditHoldFor,
   getEpoch,
   getFactById,
@@ -183,11 +179,12 @@ import {
   markRecallUsed,
   persistAnchorVerdicts,
   prefetchAnchorCache,
-  recordReadTimeHold,
   replaceFactTerms,
+  rowAfterUpdate,
   setEmbeddingMeta,
   setFactStatusChangedAt,
   updateFact,
+  listScreenHeldIds,
   upsertFactLink,
 } from "./storage.js";
 import { extractFacets } from "./facets.js";
@@ -269,7 +266,7 @@ function buildEditPriorPayload(before: Fact, patch: FactUpdate, allowlist: reado
   // Marks a row this code wrote, so undo can tell a legacy row (no status recorded) from a non-status edit that never needed one.
   const prior: Partial<Record<EditableFactField, unknown>> & { statusTracked?: true; statusChangedAt?: string | null } = { statusTracked: true };
   // An edit that demotes an active or pinned fact also records its status, so undo restores the status the edit changed.
-  const demotes = editHoldFor(before, patch) !== null && (before.status === "active" || before.status === "pinned") && !("status" in patch);
+  const demotes = !("status" in patch) && isLiveFact(before) && liveStatusFor(rowAfterUpdate(before, patch), before.status) !== before.status;
   const touched: FactUpdate = demotes ? { ...patch, status: before.status } : patch;
   for (const field of EDITABLE_FACT_FIELDS) {
     if (field in touched) {
@@ -493,7 +490,7 @@ function formatFactSummary(fact: Fact): string {
   const kv = fact.subject !== null ? ` ${escapeForTerminal(fact.subject)}=${escapeForTerminal(fact.value ?? "")}` : "";
   const scopeRoot = fact.scope !== "global" ? (fact.scopeRoot ?? null) : null;
   const binding = scopeRoot !== null ? ` @${escapeForTerminal(scopeRoot)}` : "";
-  return `${fact.id}  [${fact.kind}/${fact.status}${binding}]${kv}  ${escapeForTerminal(fact.text)}`;
+  return `${fact.id}  [${fact.kind}/${liveStatusFor(fact, fact.status)}${binding}]${kv}  ${escapeForTerminal(fact.text)}`;
 }
 
 /** What `mem show` knows about the fact that replaced this one: the id recovered from the audit log, and the winner itself when it is still in the store (`mem gc` can prune it, and it may since have been superseded in turn -- its own `status` is what says so). */
@@ -557,7 +554,8 @@ function formatFactDetail(
   const lines: string[] = [
     `id: ${fact.id}`,
     `kind: ${fact.kind}`,
-    `status: ${fact.status}`,
+    `status: ${liveStatusFor(fact, fact.status)}`,
+    ...[formatPendingHoldLine(fact)].filter((line): line is string => line !== null),
     `text: ${escapeForTerminal(fact.text)}`,
     `subject: ${escapeForTerminal(fact.subject ?? "(none)")}`,
     `value: ${escapeForTerminal(fact.value ?? "(none)")}`,
@@ -644,6 +642,8 @@ interface ExportedFactJson {
   readonly captured_host?: string | null;
   readonly captured_model?: string | null;
   readonly captured_project?: string | null;
+  /** The row's approval (`review` or `import`), the field its export trust tag covers (src/exportTrust.ts). */
+  readonly approved_by?: Fact["approval"];
   /** Present only when `status` is `"superseded"`. The winner's id, or `null` when no supersession edge is known -- see `factToExportJson`. */
   readonly superseded_by?: string | null;
   readonly embedding?: number[] | null;
@@ -670,7 +670,7 @@ function factToExportJson(
     why: fact.why ?? null,
     captured_at: fact.captured_at,
     anchor: fact.anchor,
-    status: fact.status,
+    status: liveStatusFor(fact, fact.status),
     confidence: fact.confidence,
     last_surfaced_at: fact.last_surfaced_at ?? null,
     prior_status: fact.prior_status ?? null,
@@ -679,6 +679,7 @@ function factToExportJson(
     captured_host: fact.captured_host ?? null,
     captured_model: fact.captured_model ?? null,
     captured_project: fact.captured_project ?? null,
+    approved_by: fact.approval,
     // Only meaningful for a superseded fact -- omitted (not `null`) for every other status so an untouched call site (mem list --json, mem show --json's embedded `fact`) does not start asserting `superseded_by: null` for a fact nobody checked the audit log for.
     ...(fact.status === "superseded" ? { superseded_by: options.supersededBy ?? null } : {}),
     ...(includeEmbedding ? { embedding: fact.embedding === null ? null : Array.from(fact.embedding) } : {}),
@@ -753,10 +754,10 @@ function formatPendingSourceLine(db: Database.Database, fact: Fact): string | nu
   return newest === undefined ? null : `    source: [${newest.storedAt}] ${escapeForTerminal(newest.excerpt)}`;
 }
 
-/** A line telling the reviewer why a pending fact came from a screened non-user source (src/injectionScreen.ts), or `null` when no hold was recorded. The audit detail names the shapes, never the matched text. */
-function formatPendingInjectionLine(db: Database.Database, fact: Fact): string | null {
-  const held = listAuditLogForFact(db, fact.id).find((row) => row.event === INJECTION_HOLD_EVENT);
-  return held === undefined ? null : `    screened: ${escapeForTerminal(held.detail)}`;
+/** Hold reasons for a held fact, from eligibilityOf; null when live. Never the matched text. */
+function formatPendingHoldLine(fact: Fact): string | null {
+  const eligibility = eligibilityOf(fact);
+  return eligibility.live ? null : `    screened: ${escapeForTerminal(holdReasons(eligibility.holds))}`;
 }
 
 /** `null` for the common case (`sightings` is 0: never restated, or predates the column, which reads identically -- see `Fact.sightings`'s doc comment). A fact worth showing here is one a human reviewing the queue should weigh more heavily for having been said more than once; the count is display only, same non-gating contract as `formatPendingSourceLine` and `formatPendingContradictionLine` beside it. */
@@ -765,14 +766,12 @@ function formatPendingSightingsLine(fact: Fact): string | null {
   return sightings > 0 ? `    sighted again ${sightings} time${sightings === 1 ? "" : "s"} since` : null;
 }
 
-/** Names the single best-matching live fact a pending `correction` -- or any pending fact carrying a `subject`, since that is exactly what a same-subject contradiction is keyed on -- may contradict once promoted. Reuses `findRelatedFacts`, the same entity/topic-weighted lookup `mem show --related` already runs, rather than inventing a second similarity mechanism for one more bucket. Narrowed to `active`/`pinned` candidates: `findRelatedFacts` also surfaces pending/contested neighbours (labelled, for `mem show --related`'s inspection purpose), but "may contradict" only means something against the ground truth this fact could eventually replace -- another pending or contested fact is not live enough yet to be worth flagging as a rival. A label, not a gate: this never supersedes, changes status, or promotes anything, same contract as `mem show --related`. Only the top match prints, same shape as `formatUnanchoredSuggestionLine` offering only its first viable anchor candidate -- ambiguity narrowed to one line is the point. */
+/** Names the top `isLiveFact` match a pending correction or subject-keyed fact may contradict. Label only. */
 function formatPendingContradictionLine(db: Database.Database, fact: Fact, root: string): string | null {
   if (fact.kind !== "correction" && fact.subject === null) {
     return null;
   }
-  const [top] = findRelatedFacts(db, fact, root).filter(
-    (related) => related.fact.status === "active" || related.fact.status === "pinned"
-  );
+  const [top] = findRelatedFacts(db, fact, root).filter((related) => isLiveFact(related.fact));
   if (top === undefined) {
     return null;
   }
@@ -992,8 +991,10 @@ const UNANCHORED_ELIGIBLE_KINDS: ReadonlySet<FactKind> = new Set<FactKind>(["dec
 /** Builds the `mem review` listing: pending facts (never auto-promoted, S9), contested facts (deterministic contradiction detection re-run fresh over the live active/pinned pool, never trusting a possibly-stale `status` column -- same discipline as retrieval.ts), anchor-contradicted facts (including pins -- S8: a pin is exempt from decay, never from contradiction/anchor suppression), pins overdue for re-confirmation, and unanchored-but-checkable facts (ground-truth facts carrying no anchor whose text names a path/URL/config file an anchor could be written against -- the one bucket that is a nudge rather than a pending decision). `options.sinceEpoch` restricts every bucket to facts with `epoch > sinceEpoch` (applied at the source -- pending/groundTruth queries -- so contested/contradicted/pins, which are derived from groundTruth, inherit the filter automatically). `options.section` restricts the output to one bucket. `options.summary` prints per-bucket counts instead of full listings. */
 function formatReview(db: Database.Database, root: string, options: ReviewOptions = {}): string {
   const epochFilter: FactFilter = options.sinceEpoch !== undefined ? { epochAfter: options.sinceEpoch } : {};
+  // Lag rows (stored active or pinned, held by the gate) are listed as pending until a write or gc demotes them, so `--promote`/`--reject` can act first.
+  const lagHeld = listFacts(db, { status: ["active", "pinned"], ...epochFilter }).filter(isLagHeld);
   // Most-restated first, then newest captured, then fact id: `listFacts` orders by `captured_at DESC` alone, so equal-timestamp rows would otherwise print in store order.
-  const pending = [...listFacts(db, { status: "pending", ...epochFilter })].sort(
+  const pending = [...listFacts(db, { status: "pending", ...epochFilter }), ...lagHeld].sort(
     (a, b) => (b.sightings ?? 0) - (a.sightings ?? 0) || b.captured_at.localeCompare(a.captured_at) || compareFactIds(a.id, b.id)
   );
   // Persisted-`contested` facts are part of the detection pool, not just live ground truth. Querying only active/pinned meant a fact `mem epoch --gc` had already marked contested vanished from the one bucket that exists to surface it: `mem review --summary` reported `contested: 0` while `mem recall` was still withholding that fact as contested, and `--promote` refused to touch it. The epoch window is deliberately NOT applied here. `detectContradictions` decides by comparing rivals, so a pool narrowed to one epoch reports a survivor whose rival fell outside the window as uncontested -- `mem review --since-epoch N` would call clean exactly the fact `mem recall` is still withholding. The window narrows what the user is asked to review, not what the detector is allowed to see, so it is applied to the derived buckets at display time instead.
@@ -1004,7 +1005,7 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
   // Both genuinely-contested facts and any stranded in the status after their rival was forgotten or edited away. The latter are cleared automatically by the next `mem epoch --gc` reconciliation, and immediately by `--promote`; either way they are withheld right now, so they belong here.
   const contested = detectionPool.filter((fact) => contestedIds.has(fact.id) || fact.status === "contested");
   const contestedShownIds = new Set(contested.map((fact) => fact.id));
-  const groundTruth = detectionPool.filter((fact) => !contestedShownIds.has(fact.id));
+  const groundTruth = detectionPool.filter((fact) => !contestedShownIds.has(fact.id) && !isLagHeld(fact));
 
   // `anchorRootFor`, not the bare caller root: a project-scoped fact carries the root its anchor is meaningful relative to, and evaluating it against wherever `mem review` happened to be run resolves the predicate inside an unrelated checkout. That fix covers project scope: retrieval has resolved project-scope roots this way since the scope_root fix. `isBoundToRoot` gates the project case further: a fact not actually bound to `root` is left `unverified` rather than evaluated at all -- unverified is honest ("cannot confirm or deny from here"), `contradicted` here would be a lie about a tree the user is not in. A `path`-scoped fact recalled from an ancestor of its binding is `isBoundToRoot`-true (the file is inside `root`) but was previously evaluated against the bare caller root regardless of where it was actually captured -- e.g. a fact anchored `file-absent yarn.lock` against its own project directory, reviewed from that project's parent, where an unrelated `yarn.lock` happens to exist. `evaluateFactFreshness` closes that: it falls back to the fact's persisted `captureRoot` (recorded by capture.ts for every scope) and reports `unverified` rather than a wrong verdict when that root is unknown.
   const contradicted = groundTruth.filter(
@@ -1051,7 +1052,7 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
       const lines = [
         verdict === "unverified" ? `    freshness: ${formatVerdict(verdict, reasonOut.reason)}` : null,
         formatPendingSightingsLine(fact),
-        formatPendingInjectionLine(db, fact),
+        formatPendingHoldLine(fact),
         formatPendingSourceLine(db, fact),
         formatPendingContradictionLine(db, fact, root),
       ].filter((line): line is string => line !== null);
@@ -1082,7 +1083,7 @@ function formatReview(db: Database.Database, root: string, options: ReviewOption
     options.section === undefined
       ? formatSection(
           CODIFIED_SECTION_TITLE,
-          listFacts(db, { status: ["active", "pinned"], ...epochFilter }).filter(isCodified),
+          listFacts(db, { status: ["active", "pinned"], ...epochFilter }).filter(isLiveFact).filter(isCodified),
           (fact) => `    codified in ${fact.codified_by ?? ""}; mem edit ${fact.id} --codified-by "" brings it back into recall`
         )
       : "";
@@ -1110,9 +1111,10 @@ function runRetentionPass(db: Database.Database): string {
   const now = new Date();
 
   // Includes persisted-`contested` facts, so this pass both detects new contradictions and clears stale ones: a fact whose rival has since been forgotten or edited into agreement is reinstated (to `pinned` where it was pinned before) instead of staying withheld forever.
-  const updates = reconcileContradictions(db, "epoch_contradiction");
+  releaseStaleNarrowingHolds(db);
+  const updates = reconcileContradictions(db, "gc");
 
-  const preferences = listFacts(db, { kind: "preference", status: "active" });
+  const preferences = listFacts(db, { kind: "preference", status: "active" }).filter(isLiveFact);
   // The single definition of the decay curve, shared with `recall`'s correctness gate -- this pass reports only, and must report on exactly the facts recall will actually downgrade.
   const decayedCount = preferences.filter((fact) => isDecayedBelowGroundTruth(fact, now)).length;
 
@@ -1150,10 +1152,11 @@ function runRetentionPass(db: Database.Database): string {
   const anchorCacheFutureCutoff = daysAgoIso(-GC_AUDIT_LOG_MAX_FUTURE_DAYS, now);
   const prunedAnchorCacheRows = deleteAnchorCacheOlderThan(db, anchorCacheCutoff, anchorCacheFutureCutoff);
 
+  const held = updates.filter((update) => update.nextStatus === "pending").length;
   const epoch = getEpoch(db);
   const remedyNote = decayedCount > 0 ? `  (mem show <id> to inspect; mem remember to refresh or mem pin to exempt)` : "";
   return (
-    `epoch=${epoch}  contradictions_resolved=${updates.length}  preferences_decayed_below_floor=${decayedCount}${remedyNote}  ` +
+    `epoch=${epoch}  contradictions_resolved=${updates.length - held}  held=${held}  preferences_decayed_below_floor=${decayedCount}${remedyNote}  ` +
     `pruned_superseded_facts=${prunedFacts}  pruned_sources=${prunedSources}  pruned_audit_log_rows=${prunedAuditRows}  ` +
     `pruned_recall_log_rows=${prunedRecallLogRows}  pruned_anchor_cache_rows=${prunedAnchorCacheRows}`
   );
@@ -1479,35 +1482,69 @@ function runConsolidatePass(db: Database.Database, options: ConsolidateCliOption
   }
 
   const threshold = options.threshold !== undefined ? parseThreshold(options.threshold) : DEFAULT_DUPLICATE_THRESHOLD;
-  const report = findDuplicateReport(db, threshold);
-  const { clusters } = report;
+  const planned = findDuplicateReport(db, threshold);
   // Run alongside `findDuplicateClusters`, not inside it: exact-text global/project duplicates are a shape that pass's own `comparabilityKey` cannot see by design (see `findCrossScopeDuplicates`'s doc comment), so this is a second, narrower pass over the same live pool rather than a change to the first one's comparability rule.
-  const crossScope = findCrossScopeDuplicates(db);
-  if (applied) {
-    for (const cluster of clusters) {
-      for (const member of cluster.duplicates) {
-        setStatusWithAudit(
-          db,
-          member.fact.id,
-          "superseded",
-          CONSOLIDATE_DUPLICATE_EVENT,
-          `${SUPERSEDED_AS_DUPLICATE_PREFIX}${cluster.keep.id} (Jaccard ${member.similarity.toFixed(2)} over topic terms)`
-        );
-      }
+  const plannedCrossScope = findCrossScopeDuplicates(db);
+  // Ruling 47: one fresh plan per --apply, computed inside the write transaction that lands its supersedes.
+  let skipped = 0;
+  const supersedeIfStillValid = (pair: {
+    readonly keepId: string;
+    readonly loserId: string;
+    readonly reason: string;
+    readonly stillHolds: () => boolean;
+  }): boolean => {
+    if (!pair.stillHolds()) {
+      skipped += 1;
+      return false;
     }
-    for (const { keep, duplicate } of crossScope) {
-      setStatusWithAudit(
-        db,
-        duplicate.id,
-        "superseded",
-        CONSOLIDATE_DUPLICATE_EVENT,
-        `${SUPERSEDED_AS_DUPLICATE_PREFIX}${keep.id} (exact text match against a global-scope fact)`
-      );
-    }
-  }
-  return [formatDuplicateClusters(report, threshold, applied), formatCrossScopeDuplicates(crossScope, applied)]
+    setStatusWithAudit(db, pair.loserId, "superseded", CONSOLIDATE_DUPLICATE_EVENT, pair.reason);
+    return true;
+  };
+  // Only what `--apply` landed is reported, so a skipped pair never inflates the superseded count.
+  const { report, crossScope } = applied
+    ? db
+        .transaction((): { report: DuplicateReport; crossScope: CrossScopeDuplicate[] } => {
+          const freshClusters = findDuplicateReport(db, threshold).clusters;
+          const freshCrossScope = findCrossScopeDuplicates(db);
+          return {
+            report: {
+              clusters: planned.clusters
+                .map((cluster) => ({
+                  ...cluster,
+                  duplicates: cluster.duplicates.filter((member) =>
+                    supersedeIfStillValid({
+                      keepId: cluster.keep.id,
+                      loserId: member.fact.id,
+                      reason: `${SUPERSEDED_AS_DUPLICATE_PREFIX}${cluster.keep.id} (Jaccard ${member.similarity.toFixed(2)} over topic terms)`,
+                      stillHolds: () => pairStillValid(db, { keepId: cluster.keep.id, loserId: member.fact.id }, freshClusters),
+                    })
+                  ),
+                }))
+                .filter((cluster) => cluster.duplicates.length > 0),
+              refusedPairs: planned.refusedPairs,
+            },
+            crossScope: plannedCrossScope.filter(({ keep, duplicate }) =>
+              supersedeIfStillValid({
+                keepId: keep.id,
+                loserId: duplicate.id,
+                reason: `${SUPERSEDED_AS_DUPLICATE_PREFIX}${keep.id} (exact text match against a global-scope fact)`,
+                stillHolds: () => crossScopePairStillValid(db, { keepId: keep.id, loserId: duplicate.id }, freshCrossScope),
+              })
+            ),
+          };
+        })
+        .immediate()
+    : { report: planned, crossScope: plannedCrossScope };
+  const skippedLine =
+    skipped > 0 ? `skipped ${skipped} planned pair${skipped === 1 ? "" : "s"}: a row changed after planning, so it was left unchanged` : "";
+  return [formatDuplicateClusters(report, threshold, applied), formatCrossScopeDuplicates(crossScope, applied), skippedLine]
     .filter((section) => section.length > 0)
     .join("\n\n");
+}
+
+/** The CLI's `--trust` flag as the closed trust choice the JSON import takes. */
+function jsonImportTrust(options: { readonly trustFlag: boolean | undefined }): ImportTrust {
+  return options.trustFlag === true ? "trust-file" : "verified-only";
 }
 
 interface RememberCliOptions {
@@ -1539,7 +1576,7 @@ interface ImportCliOptions {
   readonly scope?: string;
   readonly kind?: string;
   readonly dryRun?: boolean;
-  readonly trust?: boolean;
+  readonly trust?: true;
   readonly path?: string;
   readonly capturedAt?: string;
   readonly host?: string;
@@ -1633,23 +1670,32 @@ interface DreamCliOptions {
 
 /** `mem dream`: print what a configured model thinks follows from the stored facts. Read-only by construction -- this function never writes, and there is no flag that makes it. The question it exists to answer is whether the inferences are worth a review queue, and that is settled by reading them, not by storing them. If they are, the shape is already decided by the rest of the system: `captureSuggested`, landing every candidate `pending` and `derived`, promoted only by an explicit `mem review --promote`. */
 async function runDream(db: Database.Database, options: DreamCliOptions): Promise<string> {
-  const config = readDreamConfig();
-  if (config === null) {
+  const backend = resolveDreamBackend({ env: process.env, findOnPath: (name) => resolveBinaryOnPath(name) });
+  if (backend === null) {
     throw new UsageError(
-      `dreaming is not configured; set ${DREAM_URL_ENV} to an OpenAI-compatible chat-completions endpoint and ` +
-        `${DREAM_MODEL_ENV} to a model name (${DREAM_API_KEY_ENV} is optional). Once set, this command sends stored ` +
-        `fact text off this machine to that endpoint -- point it at a local endpoint if the store holds anything ` +
-        `you would not paste into a hosted API.`
+      `dreaming is not configured; log in to the claude or copilot CLI, or set ${DREAM_URL_ENV} to an ` +
+        `OpenAI-compatible chat-completions endpoint and ${DREAM_MODEL_ENV} to a model name (${DREAM_API_KEY_ENV} ` +
+        `is optional). Once set, this command sends stored fact text off this machine to that backend -- point ` +
+        `it at a local endpoint if the store holds anything you would not paste into a hosted API.`
     );
   }
   // The same correctness gate `retrieve()` applies before ranking: contradiction resolution runs over the whole live store, its losers and anything still `contested`/`pending` are dropped, and an anchor-`contradicted` fact is dropped too. A superseded or contradiction-losing fact is a fact the store has already decided is wrong, and reasoning over it would produce inferences grounded in retracted premises -- one step removed, the same P3 failure `retrieve()` guards against directly. No `--root` flag exists on this command (see the option below), so freshness evaluates against the current working directory, `resolveRoot`'s own default with no root given. `db` is still open here (see `withDb`'s caller below, which closes it only after this whole async command -- including the network call to the configured endpoint -- returns), so this costs nothing beyond what's already paid: an indexed point lookup per anchor, in exchange for skipping the anchor's real (filesystem) work whenever a previous call already answered it.
-  const facts = selectVerifiedFacts(listFacts(db, {}), resolveRoot(undefined), undefined, createAnchorCacheStore(db));
-  const result = await dream(facts, config, options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {});
+  const facts = selectVerifiedFacts(listFacts(db, {}), {
+    root: resolveRoot(undefined),
+    anchorCacheStore: createAnchorCacheStore(db),
+    screenHeldIds: listScreenHeldIds(db),
+  });
+  process.stderr.write(`mem dream: facts may be sent to ${backend.provider} (${backend.name})\n`);
+  const result = await dream(facts, {
+    backend,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
 
   if (options.json === true) {
     return formatJsonOrNull({
       model: result.model,
       endpoint: result.endpointLabel,
+      backend: { name: backend.name, provider: backend.provider },
       factsSent: result.sent.length,
       factsAvailable: result.available,
       candidates: result.candidates,
@@ -1735,6 +1781,11 @@ const SUBJECT_KEY_HELP =
   "Normalized key for contradiction detection; holds one value at a time, so a later --value " +
   "supersedes the earlier rather than joining it (requires --value)";
 
+/** Whether a listed fact passes the `--status` filter, judged on the status it prints. */
+function factMatchesStatusFilter(fact: Fact, statusFilter: FactFilter["status"]): boolean {
+  return statusFilter === undefined || statusFilter.includes(liveStatusFor(fact, fact.status));
+}
+
 /** Builds the Commander program. Exported so tests can introspect/parse it without going through `process.argv`. */
 export function buildProgram(): Command {
   const program = new Command();
@@ -1774,13 +1825,13 @@ export function buildProgram(): Command {
           ...(options.path !== undefined ? { path: options.path } : {}),
           ...(options.host !== undefined ? { capturedHost: options.host } : {}),
         };
-        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds, heldForReview } = await withDb((db) =>
+        const { fact, reaffirmed, promotedFromPending, supersededPendingDuplicateCount, narrowedIds, heldForReview, holdReason } = await withDb((db) =>
           captureExplicit(db, input)
         );
         const duplicateCount = supersededPendingDuplicateCount ?? 0;
         process.stdout.write(
           heldForReview === true
-            ? `held ${factNounPhrase(fact.kind)} ${fact.id} for review (the injection screen held this text; run \`mem review\` to decide)\n`
+            ? `held ${factNounPhrase(fact.kind)} ${fact.id} for review (${holdReason ?? "held by the eligibility gate"}; run \`mem review\` to decide)\n`
             : promotedFromPending === true
             ? duplicateCount > 0
               ? `remembered ${factNounPhrase(fact.kind)} ${fact.id} (resolved ${duplicateCount + 1} pending suggestions ` +
@@ -1791,7 +1842,9 @@ export function buildProgram(): Command {
               ? `reaffirmed ${factNounPhrase(fact.kind)} ${fact.id} (already stored; refreshed rather than duplicated` +
                   (fact.anchor !== null ? `; anchor: ${escapeForTerminal(fact.anchor)}` : "") +
                   `)\n`
-              : `remembered ${factNounPhrase(fact.kind)} ${fact.id}\n`
+              : fact.status === "active"
+              ? `remembered ${factNounPhrase(fact.kind)} ${fact.id}\n`
+              : `remembered ${factNounPhrase(fact.kind)} ${fact.id} as ${fact.status} (the eligibility gate held it; run \`mem review\` to decide)\n`
         );
         if (narrowedIds !== undefined) {
           process.stdout.write(`held ${narrowedIds.length} older preference${narrowedIds.length === 1 ? "" : "s"} contested as narrowed by this one: ${narrowedIds.join(", ")} (\`mem review\` resolves)\n`);
@@ -1878,15 +1931,17 @@ export function buildProgram(): Command {
           ...(options.subject !== undefined ? { subject: options.subject } : {}),
           ...(options.scope !== undefined ? { scope: parseFactScope(options.scope) } : {}),
         };
+        const { status: statusFilter, ...sqlFilter } = filter;
         const { facts, embeddingMeta, supersededByIds, trustFields } = await withDb((db) => {
-          const listed = listFacts(db, filter);
+          // Filtered on the printed status: a held active row prints pending (src/eligibility.ts).
+          const listed = listFacts(db, sqlFilter).filter((fact) => factMatchesStatusFilter(fact, statusFilter));
           // Created on first export. Each row is tagged under this install's key (src/exportTrust.ts) so a restore here keeps its source, status and approval; the key itself is never written to the export.
           const trustKey = format === "json" ? loadExportTrustKey(db, true) : null;
           return {
             trustFields:
               trustKey === null
                 ? new Map<string, ReturnType<typeof trustFieldsFor>>()
-                : new Map(listed.map((fact) => [fact.id, trustFieldsFor(trustKey, fact, fact.source_type === "derived" && isApprovedByReview(db, fact.id) ? "review" : null)] as const)),
+                : new Map(listed.map((fact) => [fact.id, trustFieldsFor(trustKey, fact)] as const)),
             facts: listed,
             embeddingMeta: getEmbeddingMeta(db) ?? null,
             // Computed only for superseded facts (findSupersedingFactId's SELECT is per-id, not free) and only here, once, rather than re-deriving it inside factToExportJson: the edge this carries forward is what lets `mem import --from-json` restore it without re-running contradiction resolution.
@@ -1952,8 +2007,8 @@ export function buildProgram(): Command {
           const fromJson = options.fromJson;
           const jsonRoot = resolveRoot(options.root);
           const result = dryRun
-            ? planImportFromJson({ path: fromJson, root: jsonRoot, ...(options.trust === true ? { trust: true } : {}) })
-            : await withDb((db) => importFromJson(db, { path: fromJson, root: jsonRoot, ...(options.trust === true ? { trust: true } : {}) }));
+            ? planImportFromJson({ path: fromJson, root: jsonRoot, trust: jsonImportTrust({ trustFlag: options.trust }) })
+            : await withDb((db) => importFromJson(db, { path: fromJson, root: jsonRoot, trust: jsonImportTrust({ trustFlag: options.trust }) }));
           // A dry run cannot see the store, so duplicate ids are the one refusal it cannot predict. Say so rather than let a clean plan imply the real import has nothing left to refuse.
           const duplicateNote =
             "note: duplicate-id conflicts are not checked in a dry run (that needs the store) -- they surface only on the real import.";
@@ -2049,6 +2104,10 @@ export function buildProgram(): Command {
         }
 
         if (options.hintFormat === true) {
+          // A `mem` started under a host CLI by `mem dream` surfaces nothing, so the child never recalls into its own prompt.
+          if (hooksSkipped(process.env)) {
+            return;
+          }
           const incompatibleFlags = [];
           if (options.kind !== undefined) {
             incompatibleFlags.push("--kind");
@@ -2144,7 +2203,7 @@ export function buildProgram(): Command {
         const root = resolveRoot(options.root);
         // The whole store, unfiltered. `--since-epoch` is deliberately NOT applied here: `retrieve` resolves contradictions across its entire input pool before any filter runs, and a pre-filtered pool is a partial one -- the reinstatement pass then reads a rival's absence as "nothing left to contest this" and un-contests the survivor. Narrowing in SQL therefore surfaced a genuinely contested fact as clean ground truth. The bound now rides in `RetrievalOptions.epochAfter` with every other filter, applied after resolution. Both reads share one connection: `openStorage` is not free (WAL open plus the schema migrations `ensureStorageSchema` runs), and splitting them would pay that twice per recall.
         const wantedEntities = options.entity ?? [];
-        const { facts, usefulness, embeddingMeta, entityKeys, entityOverlap, graphScores, anchorCacheSnapshot } = await withDb((db) => {
+        const { facts, usefulness, embeddingMeta, entityKeys, entityOverlap, graphScores, anchorCacheSnapshot, screenHeldIds } = await withDb((db) => {
           // Unconditional, because it costs one indexed lookup per identifier the query actually contains -- nothing at all for a query with none. It is the signal BM25 cannot carry: stemming reduces `src/retrieval.ts` to `src`/`retriev`/`ts` and then ranks the fact naming that file no higher than one merely using those words. Computed once here, not inline per field below, so `graphScores` can reuse it instead of paying for the same lookup twice.
           const entityOverlap = getEntityOverlapForQuery(db, query ?? "");
           // Hoisted out of the literal below so the anchor-cache prefetch can see it: the roots anchors are evaluated against are derived from the facts, not from `root` alone.
@@ -2160,6 +2219,7 @@ export function buildProgram(): Command {
             graphScores: getGraphScoresForQuery(db, query ?? "", {}, entityOverlap),
             // One indexed lookup per evaluation root on the connection already open, for the same reason as every read above: `retrieve()` below must not hold a DB handle across its embedding round trip, so whatever `anchor_cache` already knows has to be read now. Keyed on `anchorRootsFor`, not `root`: a `path` fact reached from an ancestor and a `project` fact bound elsewhere both evaluate against a root that is not this one.
             anchorCacheSnapshot: prefetchAnchorCache(db, anchorRootsFor(allFacts, root)),
+            screenHeldIds: listScreenHeldIds(db),
           };
         });
         // Disconnected from storage by construction (see storage.ts's `BufferedAnchorCacheStore`): `retrieve()` can read and write anchor verdicts through it without ever touching SQLite.
@@ -2173,6 +2233,7 @@ export function buildProgram(): Command {
           embeddingMeta === null && facts.some((fact) => fact.embedding !== null)
         );
         const retrievalOptions: RetrievalOptions = {
+          screenHeldIds,
           // Past `mem used` confirmations, fused as a third RRF rank list (see RetrievalOptions.usefulness). Empty on a store nobody has ever run `mem used` against, in which case the ranking is byte-for-byte today's BM25 ordering.
           usefulness,
           query: query ?? "",
@@ -2196,7 +2257,7 @@ export function buildProgram(): Command {
           ...(hintStyle !== "terse" ? { includeDisplayCta: false } : {}),
           ...(embeddingPlan.backend !== null ? { embeddingBackend: embeddingPlan.backend } : {}),
         };
-        const { results, totalNonWithheld, shownNonWithheld, anchorBudgetHits, readTimeHolds } = await retrieve(facts, retrievalOptions);
+        const { results, totalNonWithheld, shownNonWithheld, anchorBudgetHits } = await retrieve(facts, retrievalOptions);
         // Printed before the results rather than after: it is a caveat on the ranking that produced them, and it has to appear on the empty listing below too -- silently ranking lexically while the user believes their configured endpoint is in play is the failure this guards.
         if (embeddingPlan.incomparable !== null) {
           process.stdout.write(`note: embedding search skipped -- ${embeddingPlan.incomparable}\n`);
@@ -2209,16 +2270,6 @@ export function buildProgram(): Command {
             markFactsSurfaced(db, ordered.map((result) => result.fact.id), new Date().toISOString());
             // Same connection, same fail-open contract: any anchor verdict `retrieve()` computed this call (a fresh evaluation, or a witness mismatch on a prefetched row) is flushed here rather than opening a second connection for it.
             persistAnchorVerdicts(db, anchorCacheStore.buffer);
-            // Audits read-time holds on this connection (ruling 119), reported apart from surfacing failures.
-            try {
-              for (const fact of facts) {
-                if (readTimeHolds.includes(fact.id)) {
-                  recordReadTimeHold(db, fact);
-                }
-              }
-            } catch (error) {
-              err(`mem: could not record read-time hold -- ${extractErrorMessage(error)}`);
-            }
           });
         } catch (error) {
           err(`mem: could not mark facts surfaced -- ${extractErrorMessage(error)}`);
@@ -2270,7 +2321,11 @@ export function buildProgram(): Command {
           ...(options.subject !== undefined ? { subject: options.subject } : {}),
           ...(options.scope !== undefined ? { scope: parseFactScope(options.scope) } : {}),
         };
-        const facts = await withDb((db) => listFacts(db, filter));
+        const { status: statusFilter, ...storedFilter } = filter;
+        // Match the printed effective status, not the stored column, which can lag it.
+        const facts = (await withDb((db) => listFacts(db, storedFilter))).filter(
+          (fact) => factMatchesStatusFilter(fact, statusFilter)
+        );
         const total = facts.length;
         const effectiveLimit = options.limit ?? DEFAULT_LIST_LIMIT;
         const shown = facts.slice(0, effectiveLimit);
@@ -2390,6 +2445,9 @@ export function buildProgram(): Command {
     .option("--host <name>", HOST_OPTION_HELP)
     .action(
       guard(async (options: ScanSessionCliOptions) => {
+        if (hooksSkipped(process.env)) {
+          return;
+        }
         const envelope = options.hookStdin === true ? await readHookEnvelope() : {};
         // The PreCompact hook runs this: a compaction opens a new context window, so the next prompt sends the memory block again.
         if (options.hookStdin === true && envelope.sessionId !== undefined) {
@@ -2455,34 +2513,43 @@ export function buildProgram(): Command {
           }
           reason = options.reason;
         }
-        const resolved = await withDb((db) => {
-          const existing = resolveIdArgOrThrow(db, id);
-          const wasContested = existing.status === "contested";
-          let detail = `forgot fact (was ${existing.status})`;
-          if (options.by !== undefined) {
-            const winner = resolveIdArgOrThrow(db, options.by);
-            if (winner.id === existing.id) {
-              throw new UsageError(`fact ${existing.id} cannot supersede itself -- name a different fact with --by`);
+        const resolved = await withDb((db) =>
+          // The read, the --by checks and the write share one transaction, so a refused forget leaves both rows as they were.
+          db.transaction((): string => {
+            const existing = resolveIdArgOrThrow(db, id);
+            const wasContested = existing.status === "contested";
+            let detail = `forgot fact (was ${existing.status})`;
+            if (options.by !== undefined) {
+              const winner = resolveIdArgOrThrow(db, options.by);
+              if (winner.id === existing.id) {
+                throw new UsageError(`fact ${existing.id} cannot supersede itself -- name a different fact with --by`);
+              }
+              // A pending/contested/superseded winner is itself withheld from recall, so naming it would retire this fact in favour of one nothing can surface.
+              if (winner.status !== "active" && winner.status !== "pinned") {
+                throw new UsageError(
+                  `fact ${winner.id} is not live (status: ${winner.status}) -- --by must name an active or pinned fact`
+                );
+              }
+              const winnerEligibility = eligibilityOf(winner);
+              if (!winnerEligibility.live) {
+                throw new UsageError(
+                  `fact ${winner.id} is held (${holdReasons(winnerEligibility.holds)}) -- --by must name a fact that is live`
+                );
+              }
+              // Same `<prefix><id>: <reason>` shape reviewActions writes, so findSupersedingFactId reads it back for `mem show` and `mem export`. Status is already `superseded`, as for every other path that names a winner.
+              detail = `${SUPERSEDED_BY_FACT_PREFIX}${winner.id}: ${detail}`;
             }
-            // A pending/contested/superseded winner is itself withheld from recall, so naming it would retire this fact in favour of one nothing can surface.
-            if (winner.status !== "active" && winner.status !== "pinned") {
-              throw new UsageError(
-                `fact ${winner.id} is not live (status: ${winner.status}) -- --by must name an active or pinned fact`
-              );
+            if (reason !== undefined) {
+              detail = `${detail}${FORGET_REASON_MARKER}${reason}`;
             }
-            // Same `<prefix><id>: <reason>` shape reviewActions writes, so findSupersedingFactId reads it back for `mem show` and `mem export`. Status is already `superseded`, as for every other path that names a winner.
-            detail = `${SUPERSEDED_BY_FACT_PREFIX}${winner.id}: ${detail}`;
-          }
-          if (reason !== undefined) {
-            detail = `${detail}${FORGET_REASON_MARKER}${reason}`;
-          }
-          setStatusWithAudit(db, existing.id, "superseded", "forget", detail);
-          releaseStaleNarrowingHolds(db);
-          if (wasContested) {
-            reconcileContradictions(db, "forget");
-          }
-          return existing.id;
-        });
+            setStatusWithAudit(db, existing.id, "superseded", "forget", detail);
+            releaseStaleNarrowingHolds(db);
+            if (wasContested) {
+              reconcileContradictions(db, "forget");
+            }
+            return existing.id;
+          }).immediate()
+        );
         process.stdout.write(`forgot ${resolved}\n`);
       })
     );
@@ -2492,20 +2559,29 @@ export function buildProgram(): Command {
     .description("Exempt a fact from time-decay (still subject to contradiction/anchor suppression)")
     .action(
       guard(async (id: string) => {
-        const resolved = await withDb((db) => {
-          const existing = resolveIdArgOrThrow(db, id);
-          // Pinning is a promotion to decay-exempt ground truth, so it is gated exactly like `mem review --promote`. Without this it was a side door around every withheld status: an id copied out of `mem list` would launder a `pending` suggestion -- never reviewed by a human, which is the one invariant `captureSuggested` hardcodes its status to protect -- straight into maximal trust, and would equally resurrect a `superseded` or `contested` fact that recall is deliberately withholding.
-          if (existing.status !== "active" && existing.status !== "pinned") {
-            throw new UsageError(
-              `fact ${existing.id} is ${existing.status}, not active -- only an active fact can be pinned. ` +
-                (existing.status === "pending" || existing.status === "contested"
-                  ? `Resolve it first with \`mem review --promote ${existing.id}\`, then pin it.`
-                  : `A ${existing.status} fact is withheld from ground truth; re-capture it with \`mem remember\` if it is still true.`)
-            );
-          }
-          setStatusWithAudit(db, existing.id, "pinned", "pin", `pinned fact (was ${existing.status})`);
-          return existing.id;
-        });
+        const resolved = await withDb((db) =>
+          // The read, the status and eligibility checks, and the write share one transaction, so a held fact cannot be pinned on a stale read.
+          db.transaction((): string => {
+            const existing = resolveIdArgOrThrow(db, id);
+            // Pinning is a promotion to decay-exempt ground truth, so it is gated exactly like `mem review --promote`. Without this it was a side door around every withheld status: an id copied out of `mem list` would launder a `pending` suggestion -- never reviewed by a human, which is the one invariant `captureSuggested` hardcodes its status to protect -- straight into maximal trust, and would equally resurrect a `superseded` or `contested` fact that recall is deliberately withholding.
+            if (existing.status !== "active" && existing.status !== "pinned") {
+              throw new UsageError(
+                `fact ${existing.id} is ${existing.status}, not active -- only an active fact can be pinned. ` +
+                  (existing.status === "pending" || existing.status === "contested"
+                    ? `Resolve it first with \`mem review --promote ${existing.id}\`, then pin it.`
+                    : `A ${existing.status} fact is withheld from ground truth; re-capture it with \`mem remember\` if it is still true.`)
+              );
+            }
+            const eligibility = eligibilityOf(existing);
+            if (!eligibility.live) {
+              throw new UsageError(
+                `fact ${existing.id} is held (${holdReasons(eligibility.holds)}) and cannot be pinned -- approve it with \`mem review\` first`
+              );
+            }
+            setStatusWithAudit(db, existing.id, "pinned", "pin", `pinned fact (was ${existing.status})`);
+            return existing.id;
+          }).immediate()
+        );
         process.stdout.write(`pinned ${resolved}\n`);
       })
     );
@@ -2736,7 +2812,11 @@ export function buildProgram(): Command {
             screenMergedFactOrThrow(db, fact, key ?? {}, root, "review_promote", reasonText ?? "");
             return key === undefined ? promotePending(db, fact.id, reason) : promotePending(db, fact.id, reason, key);
           });
-          process.stdout.write(`promoted ${outcome.id}\n`);
+          if (outcome.landed === "active" || outcome.landed === "pinned") {
+            process.stdout.write(`promoted ${outcome.id}\n`);
+          } else {
+            process.stdout.write(`${outcome.id} stays held as ${outcome.landed}, not promoted: ${escapeForTerminal(holdReasons(outcome.holds))}\n`);
+          }
           if (outcome.note !== undefined) {
             process.stdout.write(`${outcome.note}\n`);
           }
@@ -2770,8 +2850,9 @@ export function buildProgram(): Command {
     .command("dream")
     .description(
       "Report facts a configured model thinks follow from several stored facts together -- an evaluation " +
-        "surface: it writes nothing, and there is no flag that makes it. Off unless " +
-        `${DREAM_URL_ENV}/${DREAM_MODEL_ENV} are set. Note: \`mem dream\` and \`mem embed\` both send fact text off this machine. ` +
+        "surface: it stores no candidates. By default it runs the installed `claude` CLI (else `copilot`); " +
+        `setting ${DREAM_URL_ENV} sends to that OpenAI-compatible chat-completions endpoint instead, with ${DREAM_MODEL_ENV} required. ` +
+        "Off when neither CLI is on PATH and no URL is set. Note: `mem dream` and `mem embed` both send fact text off this machine. " +
         "Premises are gated the same way `mem recall` gates ground truth: contradiction losers, pending/contested " +
         "facts, and anchor-contradicted facts are never sent. Freshness re-checks against the current working " +
         "directory (this command takes no root option -- see below), same as any other mem command given none."

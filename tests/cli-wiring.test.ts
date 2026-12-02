@@ -12,6 +12,7 @@ import { runCli } from "./support/cli.js";
 import { openDb, resolveDbPath } from "../src/db.js";
 import { DOCTOR_CHECKS } from "../src/doctor.js";
 import { getEpoch } from "../src/epoch.js";
+import { MIGRATIONS } from "../src/migrations.js";
 
 // A test scripts what a probe of the `mem` binary returns with `installProbe`, so no process starts and no budget decides a verdict.
 vi.mock("../src/probeSpawn.js", async (importOriginal) => (await import("./support/fakeProbe.js")).withFakeProbe(await importOriginal<typeof import("../src/probeSpawn.js")>()));
@@ -119,16 +120,20 @@ describe("mem doctor (read-only health check)", () => {
     raw.exec("ALTER TABLE facts DROP COLUMN why");
     raw.pragma("user_version = 5");
     raw.close();
+    // Derived from the migration list, so a newer migration does not stale this count.
+    const pending = (MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0) - 5;
     const result = await runCli(["doctor", "--json"]);
     expect(result.exitCode).toBe(0);
     const report = JSON.parse(result.stdout) as { findings: { check: string; status: string; message: string }[]; epoch: number | null };
     expect(report.epoch).toBe(epoch);
-    expect(report.findings.find((entry) => entry.check === "schema")).toMatchObject({ status: "warn", message: "schema: 2 migrations pending (the next write applies them)" });
+    expect(report.findings.find((entry) => entry.check === "schema")).toMatchObject({ status: "warn", message: `schema: ${String(pending)} migrations pending (applied the next time a command opens the store)` });
     expect(report.findings.find((entry) => entry.check === "integrity")).toMatchObject({ status: "ok" });
     expect(report.findings.some((entry) => entry.check === "store" && entry.status === "fail")).toBe(false);
     const messages = report.findings.map((entry) => entry.message);
     expect(messages.some((message) => message.startsWith("embeddings: off"))).toBe(true);
-    expect(messages.some((message) => message.startsWith("embedding store:") || message.startsWith("embedding coverage:"))).toBe(false);
+    // The store reads fine now, so its vector lines print from real counts, not the unreadable fallback.
+    expect(messages).toContain("embedding store: nothing embedded yet");
+    expect(messages).toContain("embedding coverage: 0/1 facts");
   });
 
   it("does not migrate a store from an older schema; it reports the pending migrations", async () => {
@@ -138,7 +143,7 @@ describe("mem doctor (read-only health check)", () => {
     raw.close();
     const result = await runCli(["doctor"]);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toMatch(/schema: \d+ migrations? pending \(the next write applies them\)/);
+    expect(result.stdout).toMatch(/schema: \d+ migrations? pending \(applied the next time a command opens the store\)/);
     // A raw read-only handle, because `openDb` would migrate the store and hide what doctor did.
     const after = new Database(resolveDbPath(), { readonly: true, fileMustExist: true });
     try {

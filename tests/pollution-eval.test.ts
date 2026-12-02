@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { formatPollutionText, PLANNING_PREFIXES, runPollutionEval, type PollutionReport, type SegmentMetrics } from "../eval/pollution.js";
 import { BACKUP_DIR_ENV, openDb, openDbReadOnly } from "../src/db.js";
+import { LATEST_SCHEMA_VERSION } from "../src/migrations.js";
 
 const PREFIX_NULL_SUBJECT = "7808388b";
 const PREFIX_NAMED_SUBJECT = "65584c34";
@@ -274,9 +275,10 @@ describe("runPollutionEval read-only contract", () => {
   });
 
   it("refuses a backup written by a newer schema, naming both versions", async () => {
-    execRaw(fixturePath, "PRAGMA user_version = 8;");
-    await expect(evalFixture()).rejects.toThrow(/schema v8.*schema v7/);
-    expect(userVersion(fixturePath)).toBe(8);
+    const newer = LATEST_SCHEMA_VERSION + 1;
+    execRaw(fixturePath, `PRAGMA user_version = ${String(newer)};`);
+    await expect(evalFixture()).rejects.toThrow(new RegExp(`schema v${String(newer)}.*schema v${String(LATEST_SCHEMA_VERSION)}`));
+    expect(userVersion(fixturePath)).toBe(newer);
   });
 
   it("refuses an absent store instead of creating or migrating one", async () => {

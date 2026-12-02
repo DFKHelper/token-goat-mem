@@ -16,6 +16,7 @@ export function makeFact(overrides: Partial<Fact> & Pick<Fact, "id">): Fact {
     status: "active",
     confidence: 1,
     embedding: null,
+    approval: null,
     ...overrides,
   };
 }

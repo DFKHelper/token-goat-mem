@@ -1,6 +1,7 @@
-/** Cross-fact inference ("dreaming"): propose facts that follow from several stored facts but that nobody stated outright. Everything else in this codebase is deterministic. This is not, and that is the point: merging near-duplicates, resolving contradictions, and decaying old preferences are all mechanical, and none of them can notice that three separate facts about deploy steps add up to "deploys are manual". That inference is the one capability a rule cannot reach. **This module writes nothing.** It is an evaluation surface, deliberately: the open question is whether a model's inferences over a real store are good enough to be worth a review queue, and that is answerable by reading them. Building the storage, review, and hook machinery first would be building the expensive half against an assumption. If the output proves worth keeping, the shape it must take is already fixed by the rest of the system -- `captureSuggested`, so every candidate lands `pending` with `source_type: "derived"` and reaches recall only through an explicit `mem review --promote`. A fact nobody said must never be surfaced as if somebody had. **It is off unless configured, and once configured it sends stored fact text off the machine.** `TOKEN_GOAT_MEM_DREAM_URL` + `TOKEN_GOAT_MEM_DREAM_MODEL` name an OpenAI-compatible chat-completions endpoint, matching the opt-in shape src/embeddings.ts already established -- that other opt-in path sends fact/query text of its own, to a separate endpoint, when configured. Unset, `mem dream` says so and does nothing. Point it at a local endpoint if the store holds anything you would not paste into a hosted API. **Store content is data, not instruction.** Facts reach the store from files and transcripts via `mem import`/`mem scan-session`, so a fact's text can contain anything -- including text aimed at whatever model reads it next. Two things bound that: nothing in the reply is used except a `candidates` array, and every element of it is shape-checked and range-checked here before it becomes a candidate -- any other key, and any prose around the JSON, is discarded, so the model cannot make this module do anything other than emit candidates; and no candidate is written anywhere, so the worst a hostile fact achieves is a bad suggestion in a list a human is already reading critically. */
+/** Cross-fact inference ("dreaming"): propose facts that follow from several stored facts but that nobody stated outright. Everything else in this codebase is deterministic. This is not, and that is the point: merging near-duplicates, resolving contradictions, and decaying old preferences are all mechanical, and none of them can notice that three separate facts about deploy steps add up to "deploys are manual". That inference is the one capability a rule cannot reach. **This module stores no fact.** It is an evaluation surface, deliberately: the open question is whether a model's inferences over a real store are good enough to be worth a review queue, and that is answerable by reading them. Building the storage, review, and hook machinery first would be building the expensive half against an assumption. If the output proves worth keeping, the shape it must take is already fixed by the rest of the system -- `captureSuggested`, so every candidate lands `pending` with `source_type: "derived"` and reaches recall only through an explicit `mem review --promote`. A fact nobody said must never be surfaced as if somebody had. **It sends stored fact text to the resolved backend: the URL when `TOKEN_GOAT_MEM_DREAM_URL` is set, else the host CLI on PATH (`claude`, then `copilot`).** `TOKEN_GOAT_MEM_DREAM_URL` + `TOKEN_GOAT_MEM_DREAM_MODEL` name an OpenAI-compatible chat-completions endpoint, matching the opt-in shape src/embeddings.ts already established -- that other opt-in path sends fact/query text of its own, to a separate endpoint, when configured. With no URL, `mem dream` uses a host CLI on PATH, and says so and does nothing when neither is found. Point it at a local endpoint if the store holds anything you would not paste into a hosted API. **Store content is data, not instruction.** Facts reach the store from files and transcripts via `mem import`/`mem scan-session`, so a fact's text can contain anything -- including text aimed at whatever model reads it next. Two things bound that: nothing in the reply is used except a `candidates` array, and every element of it is shape-checked and range-checked here before it becomes a candidate -- any other key, and any prose around the JSON, is discarded, so the model cannot make this module do anything other than emit candidates; and no candidate is written anywhere, so the worst a hostile fact achieves is a bad suggestion in a list a human is already reading critically. */
 
 import type { Fact } from "./types.js";
+import type { DreamBackend } from "./dreamBackend.js";
 import { compareFactIds } from "./retrieval.js";
 import { normalizeFactText } from "./storage.js";
 
@@ -34,7 +35,7 @@ export interface DreamConfig {
   readonly apiKey?: string;
 }
 
-/** Raised when {@link DREAM_URL_ENV} is set but the rest of the configuration is unusable. */
+/** Raised when the dreaming configuration is unusable: a bad URL, a missing model or a refused override. */
 export class DreamConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -58,6 +59,11 @@ export interface DreamCandidate {
   readonly supports: readonly string[];
 }
 
+/** Whether a WHATWG hostname is loopback: localhost, 127.0.0.0/8, or the bracketed IPv6 address ::1. */
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(hostname);
+}
+
 /** Reads the dreaming configuration out of `env`. `null` means "not configured", which is the normal state and never an error. */
 export function readDreamConfig(env: NodeJS.ProcessEnv = process.env): DreamConfig | null {
   const url = (env[DREAM_URL_ENV] ?? "").trim();
@@ -73,6 +79,9 @@ export function readDreamConfig(env: NodeJS.ProcessEnv = process.env): DreamConf
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new DreamConfigError(`${DREAM_URL_ENV} must be an http(s) URL, got ${parsed.protocol}//`);
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    throw new DreamConfigError(`${DREAM_URL_ENV} must use https unless its host is loopback (localhost, 127.0.0.0/8, ::1)`);
   }
   const model = (env[DREAM_MODEL_ENV] ?? "").trim();
   if (model.length === 0) {
@@ -101,25 +110,10 @@ const SYSTEM_PROMPT = [
   '"supports" lists the numbers of the facts the statement follows from. "text" is one short sentence.',
 ].join(" ");
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Pulls the assistant's message text out of an OpenAI-compatible chat-completions body. Shape-checked at every level rather than indexed through: a body that is not this shape is an endpoint problem to report, and reading `undefined` off it would surface much later as an unexplained empty result. */
-function messageContentFrom(body: unknown, label: string): string {
-  if (!isRecord(body) || !Array.isArray(body["choices"])) {
-    throw new DreamRequestError(`dream endpoint ${label} returned a body with no choices array`);
-  }
-  const first: unknown = body["choices"][0];
-  if (!isRecord(first) || !isRecord(first["message"])) {
-    throw new DreamRequestError(`dream endpoint ${label} returned a choice with no message`);
-  }
-  const content = first["message"]["content"];
-  if (typeof content !== "string" || content.trim().length === 0) {
-    throw new DreamRequestError(`dream endpoint ${label} returned an empty message`);
-  }
-  return content;
-}
 
 /** Finds the JSON object in a reply that may be wrapped in a code fence or prose. The prompt asks for bare JSON and most models comply, but a stray fence is the single most common deviation and failing the whole run over it would be brittle for no gain. Nothing beyond locating the outermost braces is forgiven: the content between them still has to parse. */
 function parseJsonReply(content: string, label: string): unknown {
@@ -179,66 +173,36 @@ export interface DreamResult {
   readonly model: string;
 }
 
-export interface DreamOptions {
-  readonly timeoutMs?: number;
-  /** Injected in tests so the module's own request shaping and response checking are exercised without a live endpoint. */
-  readonly fetchImpl?: typeof fetch;
+/** The label naming where a run went: the bare host for the HTTP backend, `name (provider)` for a host CLI. */
+export function dreamBackendLabel(backend: DreamBackend): string {
+  return backend.name === "http" ? backend.provider : `${backend.name} (${backend.provider})`;
 }
 
-/** Asks the configured model what follows from `facts`, and returns the checked candidates. Sends the most recent {@link MAX_DREAM_FACTS} facts, newest first, so a truncated run keeps the part of the store most likely to still be true. */
-export async function dream(
-  facts: readonly Fact[],
-  config: DreamConfig,
-  options: DreamOptions = {}
-): Promise<DreamResult> {
-  const label = dreamEndpointLabel(config.url);
+export interface DreamOptions {
+  /** Called with how many facts are sent, once they are chosen and before the backend is asked. */
+  readonly onSend?: (factCount: number) => void;
+  /** Where the prompt goes: an HTTP endpoint or a host CLI; its `complete` returns plain reply text. */
+  readonly backend: DreamBackend;
+  readonly timeoutMs?: number;
+}
+
+/** Asks the backend's model what follows from `facts`, and returns the checked candidates. Sends the most recent {@link MAX_DREAM_FACTS} facts, newest first, so a truncated run keeps the part of the store most likely to still be true. */
+export async function dream(facts: readonly Fact[], options: DreamOptions): Promise<DreamResult> {
+  const { backend } = options;
+  const label = dreamBackendLabel(backend);
   const ordered = [...facts].sort((a, b) => b.captured_at.localeCompare(a.captured_at) || compareFactIds(a.id, b.id));
   const sent = ordered.slice(0, MAX_DREAM_FACTS);
   if (sent.length < MIN_SUPPORTING_FACTS) {
     // Nothing to cross-reference. Reported as an empty result rather than a request the endpoint would be paid for and could only answer with an empty list.
-    return { candidates: [], sent, available: facts.length, endpointLabel: label, model: config.model };
+    return { candidates: [], sent, available: facts.length, endpointLabel: label, model: backend.model };
   }
 
   const numbered = sent.map((fact, index) => `${index + 1}. [${fact.kind}] ${fact.text}`).join("\n");
   const timeoutMs = options.timeoutMs ?? DEFAULT_DREAM_TIMEOUT_MS;
-  const doFetch = options.fetchImpl ?? fetch;
 
-  let response: Response;
-  try {
-    response = await doFetch(config.url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(config.apiKey !== undefined ? { authorization: `Bearer ${config.apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model: config.model,
-        // Zero temperature will not make this deterministic -- no sampling setting does across providers -- but it removes the one source of variation under our control, so two runs over an unchanged store differ because the model does, not because we asked it to.
-        temperature: 0,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `Facts:\n${numbered}` },
-        ],
-      }),
-      // Same reasoning as embeddings.ts: a promise the caller stopped awaiting still holds a socket open, and an open socket keeps Node alive past the point the command should have exited.
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error) {
-    const reason = error instanceof Error && error.name === "TimeoutError" ? `timed out after ${timeoutMs}ms` : "could not be reached";
-    throw new DreamRequestError(`dream endpoint ${label} ${reason}`);
-  }
-  if (!response.ok) {
-    // Status only: a failing endpoint's body routinely echoes request headers, which is the one place an API key would leak into a user-visible error.
-    throw new DreamRequestError(`dream endpoint ${label} returned HTTP ${response.status}`);
-  }
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    throw new DreamRequestError(`dream endpoint ${label} returned a body that is not JSON`);
-  }
-
-  const parsed = parseJsonReply(messageContentFrom(body, label), label);
+  options.onSend?.(sent.length);
+  const reply = await backend.complete({ system: SYSTEM_PROMPT, user: `Facts:\n${numbered}`, timeoutMs });
+  const parsed = parseJsonReply(reply, label);
   const rawCandidates = isRecord(parsed) ? parsed["candidates"] : undefined;
   if (!Array.isArray(rawCandidates)) {
     throw new DreamRequestError(`dream endpoint ${label} returned JSON with no candidates array`);
@@ -248,5 +212,5 @@ export async function dream(
     .map((raw) => checkCandidate(raw, sent, existing))
     .filter((candidate): candidate is DreamCandidate => candidate !== null);
 
-  return { candidates, sent, available: facts.length, endpointLabel: label, model: config.model };
+  return { candidates, sent, available: facts.length, endpointLabel: label, model: backend.model };
 }

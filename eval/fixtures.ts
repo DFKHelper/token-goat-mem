@@ -154,6 +154,7 @@ export function generateCorpus(seed: number = EVAL_SEED, count = 400): readonly 
     const anchored = chance(rng, 0.4);
     return {
       id: nextId(),
+      approval: null,
       text: template.text(value, kind),
       kind,
       subject: template.subject,

@@ -337,6 +337,27 @@ describe("default limits on mem list / mem recall (never hiding pending/conteste
     expect(result.stdout).toContain("showing 5 of 25 -- use --limit to see more");
   });
 
+  it("mem list --status filters on the status it prints, so a stored-active row the gate holds is pending", async () => {
+    const db = openStorage(resolveDbPath());
+    const held = insertFact(db, {
+      text: "a derived preference the gate holds",
+      kind: "preference",
+      scope: "global",
+      source_type: "derived",
+      status: "pending",
+      captured_at: new Date(2020, 0, 1).toISOString(),
+    });
+    // Stored active while the gate holds it: the lag a row carries until its next write.
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(held.id);
+    db.close();
+
+    const active = await runCli(["list", "--status", "active"]);
+    expect(active.stdout).not.toContain("a derived preference the gate holds");
+    const pending = await runCli(["list", "--status", "pending"]);
+    expect(pending.stdout).toContain("[preference/pending]");
+    expect(pending.stdout).toContain("a derived preference the gate holds");
+  });
+
   it("mem list rejects a malformed --limit argument", async () => {
     seedManyActiveFacts(5);
     const result = await runCli(["list", "--limit", "5x"]);
@@ -803,6 +824,25 @@ describe("mem edit records what the fact said before", () => {
     const human = (await runCli(["show", id])).stdout;
     expect(human).toContain("history:");
     expect(human).toContain("we use yarn");
+  });
+
+  it("a text-only edit of an already-held row records no status change in its prior payload", async () => {
+    // Stored active but held by the gate, so not live: an edit cannot demote it.
+    const db = openStorage(resolveDbPath());
+    const id = insertFact(db, { text: "Deploys happen on Fridays", kind: "preference", scope: "global", source_type: "derived", status: "pending", captured_at: "2026-03-01T00:00:00.000Z", confidence: 0.6 }).id;
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(id);
+    db.close();
+
+    const edited = await runCli(["edit", id, "--text", "Deploys happen on Thursdays"]);
+    expect(edited.exitCode).toBe(0);
+
+    const reader = openStorage(resolveDbPath());
+    const edit = reader.prepare("SELECT prior_json FROM audit_log WHERE fact_id = ? AND event = 'edit' ORDER BY rowid").get(id) as { prior_json: string | null } | undefined;
+    reader.close();
+    const prior = JSON.parse(edit?.prior_json ?? "null") as Record<string, unknown> | null;
+    expect(prior).toMatchObject({ statusTracked: true });
+    expect(prior).not.toHaveProperty("status");
+    expect(prior).not.toHaveProperty("statusChangedAt");
   });
 });
 

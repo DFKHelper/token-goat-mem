@@ -20,7 +20,9 @@ import {
   MAX_CAPTURED_MODEL_LENGTH,
   MAX_CAPTURED_PROJECT_LENGTH,
 } from "./storedValues.js";
-import { countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, screenOnInsert, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
+import { approveFact, countEmbeddedFacts, getEmbeddingMeta, getFactById, ID_PREFIX_PATTERN, insertScreenedFact, setEmbeddingMeta, setFactHeldBy } from "./storage.js";
+import { eligibilityOf, holdReasons, insertCandidate, liveStatusFor } from "./eligibility.js";
+import { setStatusWithAudit } from "./transitions.js";
 import { FACT_KINDS, FACT_SCOPES, FACT_STATUSES } from "./types.js";
 import type { Fact, FactKind, FactScope, FactSourceType, FactStatus, NewFact } from "./types.js";
 
@@ -52,6 +54,8 @@ interface ParsedEntry {
   readonly supersededByRaw: string | null;
   /** The row as the file states its trust fields, with the tag the file carries, for `verifyRowTag`. Absent when `newFact` is `null`. */
   readonly trust?: { readonly row: TrustedRow; readonly tag: unknown };
+  /** Applied by trustedCandidate to every row it lands, verified or not; newFact keeps the file's paths until then. */
+  readonly rebind?: { readonly scopeRoot: string | null; readonly captureRoot: string | null };
 }
 
 /** The optional text columns an export row may carry beyond the core fields, all `string | null` on the wire and absent on an export written before they existed. */
@@ -112,7 +116,7 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
   // Set below only for a project fact whose own `scopeRoot` falls outside `--root` but whose `scopeRepo` identifies the same repository `--root` is a checkout of (an export restored onto another machine, or into a second clone/worktree) -- rebinding to the caller's own `--root` rather than rejecting, since AGENTS.md/CHANGELOG.md promise export/import survives a move to another machine, where the fact's recorded `scopeRoot` path does not exist and there is no `--root` the user could otherwise pass. The oracle concern this whole check exists for (`anchorRootFor` using an imported `scopeRoot` verbatim as an anchor-evaluation root) does not apply to the rebound value -- it IS the caller's own `--root`.
   let rebindScopeRootTo: string | null = null;
   if (scopeForBindingCheck !== "global" && hasBoundScopeRoot) {
-    // `anchorRootFor` (src/retrieval.ts) uses a project-scoped fact's `scopeRoot` verbatim as the anchor-evaluation root, so an imported row that smuggles in an arbitrary directory becomes a file-existence/content-substring oracle against any path on disk, not just the caller's `--root`. Reject at import time rather than let it reach storage.
+    // `anchorRootFor` (src/retrieval.ts) uses a project-scoped fact's `scopeRoot` verbatim as the anchor-evaluation root, so an imported row that smuggles in an arbitrary directory becomes a file-existence/content-substring oracle against any path on disk, not just the caller's `--root`. Reject at import time unless `scopeRepo` identifies the import root, in which case the row is rebound to it (`trustedCandidate` applies that to unverified rows too).
     const scopeRootValue = obj["scopeRoot"] as string;
     if (!isAbsolute(scopeRootValue)) {
       return fail(`facts[${index}] has a "scopeRoot" that is not an absolute path: ${JSON.stringify(scopeRootValue)}`);
@@ -258,17 +262,13 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
   if (newFact.scope === "global") {
     // Global ignores scopeRoot everywhere it is read (isBoundToRoot, isInScope both short-circuit on scope before ever looking at it) -- normalize rather than fail so a stray binding on a global fact round-trips cleanly instead of becoming a per-item error.
     newFact.scopeRoot = null;
-  } else if (rebindScopeRootTo !== null) {
-    newFact.scopeRoot = rebindScopeRootTo;
   } else if (typeof obj["scopeRoot"] === "string") {
     newFact.scopeRoot = resolve(obj["scopeRoot"]);
   } else if (obj["scopeRoot"] === null) {
     newFact.scopeRoot = null;
   }
   // No global-forced-null branch here, unlike `scopeRoot` above -- see the validation comment for why. Otherwise the same three cases: rebound (project, identity match, outside root), preserved verbatim (already inside root, or `root` undefined so no containment check ran), or absent entirely (an export written before this column existed).
-  if (rebindCaptureRootTo !== null) {
-    newFact.captureRoot = rebindCaptureRootTo;
-  } else if (typeof obj["captureRoot"] === "string") {
+  if (typeof obj["captureRoot"] === "string") {
     newFact.captureRoot = obj["captureRoot"];
   } else if (obj["captureRoot"] === null) {
     newFact.captureRoot = null;
@@ -369,8 +369,23 @@ function validateJsonFact(raw: unknown, index: number, root: string | undefined)
     held_by: asText(obj["held_by"]),
     codified_by: asText(obj["codified_by"]),
     approved_by: asText(obj["approved_by"]),
+    why: asText(obj["why"]),
+    anchor: asText(obj["anchor"]),
+    source_ref: asText(obj["source_ref"]),
+    scope_root: asText(obj["scopeRoot"]),
+    scope_repo: asText(obj["scopeRepo"]),
+    capture_root: asText(obj["captureRoot"]),
+    captured_at: asText(obj["captured_at"]),
+    confidence: typeof obj["confidence"] === "number" ? obj["confidence"] : null,
   };
-  return { candidate, newFact, reason: null, supersededByRaw, trust: { row: trustRow, tag: obj["trust_tag"] } };
+  return {
+    candidate,
+    newFact,
+    reason: null,
+    supersededByRaw,
+    trust: { row: trustRow, tag: obj["trust_tag"] },
+    rebind: { scopeRoot: rebindScopeRootTo, captureRoot: rebindCaptureRootTo },
+  };
 }
 
 /** Validates the envelope-level `embeddingMeta` field written by `mem export` (the model/dimension `facts[].embedding` vectors were produced by, or `null` when the exporting store never recorded one). Distinguishes three states, matching `EmbeddingMeta | null`'s own null-is-meaningful shape plus "the field does not exist at all": - absent (`undefined`): an envelope written before this field existed. The vectors it carries, if any, have unknown provenance -- never treated as if they came from the model importing them. - `null`: the exporting store had no recorded model (nothing was ever embedded there, or that store was itself already in the unlabelled state) -- also unknown provenance. - `{ model, dimension }`: known provenance, importable as-is into a store recorded under the same model/dimension, or adoptable by a store that has never recorded one of its own. A malformed value is rejected outright, same discipline as every per-fact field in `validateJsonFact`: never coerced into a shape that would make an unknown-provenance vector look labelled. */
@@ -443,7 +458,7 @@ function parseJsonFacts(
 // ─────────────────────────────────────────────────────────────────────────── Import orchestration ───────────────────────────────────────────────────────────────────────────
 
 /** Reads and validates `options.path` into import candidates and their outcomes *without opening a database* -- the entire body of a `--dry-run` import, same rationale as `planImportFromMarkdown` (src/import.ts): opening mem's SQLite store does `mkdirSync` + creates the db file/WAL sidecars/schema on disk, which would contradict `--dry-run`'s "nothing written" contract. Unlike `planImportFromMarkdown`, a structurally invalid fact is already reported as `skipped_error` here (not deferred to the real import), since shape validation needs no DB access either. */
-export function planImportFromJson(options: { readonly path: string; readonly root?: string | undefined; readonly trust?: boolean | undefined; readonly home?: string | undefined }): ImportResult {
+export function planImportFromJson(options: { readonly path: string; readonly root?: string | undefined; readonly trust?: ImportTrust | undefined; readonly home?: string | undefined }): ImportResult {
   const root = resolve(options.root ?? process.cwd());
   // Same `root` the real import parses under, so the "scopeRoot outside the import root" rejection runs here too: a dry run that reports `would-import` for a fact the real run refuses is a promise the command cannot keep.
   const { filePath, entries } = parseJsonFacts(options.path, root);
@@ -473,19 +488,32 @@ export function planImportFromJson(options: { readonly path: string; readonly ro
       };
     }
     // The same tag check, distrust and screen the real import runs, so the report names what it would drop or hold. The key is read from the home without opening or creating a store; no key means no row verifies.
-    const verified = entry.trust !== undefined && verifyRowTag(trustKey, entry.trust.row, entry.trust.tag);
-    const distrusted = verified || options.trust === true ? null : distrustFact(entry.newFact);
-    const landing = distrusted === null ? entry.newFact : distrusted.fact;
-    const approvedByReview = verified && entry.trust?.row.approved_by === "review" && entry.newFact.source_type === "derived";
-    const { hold, heldBack } = screenOnInsert(landing, approvedByReview);
+    const trusted = trustedCandidate({
+      newFact: entry.newFact,
+      trust: entry.trust,
+      trustKey,
+      trustOption: options.trust,
+      rebind: entry.rebind,
+    });
+    const candidate = insertCandidate(trusted.landing, trusted.approval);
+    const requested = trusted.landing.status ?? "active";
+    const landed = liveStatusFor(candidate, requested);
+    const eligibility = eligibilityOf(candidate);
     return {
       status: "dry_run",
       candidate: entry.candidate,
-      forecast: { dropped: distrusted?.dropped ?? [], heldReason: heldBack ? (hold?.reason ?? null) : null, untagged: distrusted !== null },
+      forecast: {
+        dropped: trusted.distrusted?.dropped ?? [],
+        heldReason: landed !== requested && !eligibility.live ? holdReasons(eligibility.holds) : null,
+        untagged: trusted.distrusted !== null,
+      },
     };
   });
   return { filePath, candidates, outcomes };
 }
+
+/** Tag-mismatch policy: "verified-only" distrusts the row, "trust-file" keeps the file's provenance. */
+export type ImportTrust = "verified-only" | "trust-file";
 
 export interface ImportFromJsonOptions {
   /** Path to the JSON export file to import. Resolved to an absolute path before reading. */
@@ -494,8 +522,8 @@ export interface ImportFromJsonOptions {
   readonly root?: string;
   /** When true, behaves exactly like `planImportFromJson` (no DB access, nothing written). */
   readonly dryRun?: boolean;
-  /** The user vouches for the whole file: keep each row's `source_type`, `status`, `prior_status`, `held_by` and `codified_by` as it states them, tag or no tag. For a legacy or foreign export, which carries no trust tag. A derived row still passes the injection screen. Absent or false: only a row whose tag verifies under this install keeps them. */
-  readonly trust?: boolean;
+  /** "trust-file": the user vouches for the whole file: keep each row's `source_type`, `status`, `prior_status`, `held_by` and `codified_by` as it states them, tag or no tag. For a legacy or foreign export, which carries no trust tag. A derived row still passes the injection screen. Absent or "verified-only": only a row whose tag verifies under this install keeps them. */
+  readonly trust?: ImportTrust | undefined;
 }
 
 /** What a restore changed on a row it did not trust: the trust fields the file named that were not kept. */
@@ -504,7 +532,7 @@ export interface UntrustedRow {
   readonly requestedStatus: FactStatus | null;
 }
 
-/** `fact` treated as derived: `source_type` becomes derived, a pin or a contested status becomes active (both are decisions a person makes, and a contested row's holder is dropped with `held_by`), and `prior_status`, `held_by` and `codified_by` are cleared. Returns the fact and the names of the fields it changed, for the report. */
+/** `fact` treated as derived: `source_type` becomes derived, a pin or a contested status becomes active (both are decisions a person makes), and `prior_status` and `codified_by` are cleared; `held_by` is kept, since the hold belongs to the newer fact. Returns the fact and the names of the fields it changed, for the report. */
 function distrustFact(fact: NewFact & { id: string }): { readonly fact: NewFact & { id: string }; readonly dropped: readonly string[] } {
   const dropped: string[] = [];
   const next: NewFact & { id: string } = { ...fact };
@@ -520,15 +548,70 @@ function distrustFact(fact: NewFact & { id: string }): { readonly fact: NewFact 
     dropped.push(`prior_status ${next.prior_status}`);
     next.prior_status = null;
   }
-  if (typeof next.held_by === "string") {
-    dropped.push("held_by");
-    next.held_by = null;
-  }
   if (typeof next.codified_by === "string") {
     dropped.push("codified_by");
     next.codified_by = null;
   }
   return { fact: next, dropped };
+}
+
+/** Trust-file: verified review or import tags earn "import"; otherwise verified review tags earn "review". */
+function approvalEarnedOnImport(options: { readonly taggedApproval: string | null; readonly trustOption: ImportTrust | undefined }): "review" | "import" | null {
+  const { taggedApproval, trustOption } = options;
+  if (trustOption === "trust-file") {
+    return taggedApproval === "review" || taggedApproval === "import" ? "import" : null;
+  }
+  return taggedApproval === "review" ? "review" : null;
+}
+
+/** The row an import lands and the approval its tag earns, shared by the dry run and the real import so the report and the write cannot disagree. The row is distrusted unless its tag verifies or `trust` is set; `trust` alone keeps the fields and earns no approval. */
+function trustedCandidate(options: {
+  readonly newFact: NewFact & { id: string };
+  readonly trust: ParsedEntry["trust"];
+  readonly trustKey: Parameters<typeof verifyRowTag>[0];
+  readonly trustOption: ImportTrust | undefined;
+  readonly rebind: ParsedEntry["rebind"];
+}): { readonly landing: NewFact & { id: string }; readonly distrusted: ReturnType<typeof distrustFact> | null; readonly approval: "review" | "import" | null } {
+  const { newFact, trust, trustKey, trustOption, rebind } = options;
+  const verified = trust !== undefined && verifyRowTag(trustKey, trust.row, trust.tag);
+  const trusted = verified || trustOption === "trust-file";
+  // Rebind every landing row, verified or not: validateJsonFact confines each file path to the import root or marks an identity-matched one for rebinding.
+  const rebound: NewFact & { id: string } =
+    rebind !== undefined
+      ? {
+          ...newFact,
+          ...(rebind.scopeRoot === null ? {} : { scopeRoot: rebind.scopeRoot }),
+          ...(rebind.captureRoot === null ? {} : { captureRoot: rebind.captureRoot }),
+        }
+      : newFact;
+  const distrusted = trusted ? null : distrustFact(rebound);
+  return {
+    landing: distrusted === null ? rebound : distrusted.fact,
+    distrusted,
+    approval: approvalEarnedOnImport({ taggedApproval: trust !== undefined && verified && newFact.source_type === "derived" ? trust.row.approved_by : null, trustOption }),
+  };
+}
+
+/** Records the approval a verified tag earned on a row just inserted, then lands its requested status through the gate: the insert held it pending, and approval is what lifts that hold (src/eligibility.ts). Returns the row as stored. */
+function approveImported(
+  db: Database.Database,
+  options: { readonly inserted: Fact; readonly requested: FactStatus; readonly approval: "review" | "import" | null; readonly signedPriorStatus: FactStatus | null }
+): Fact {
+  const { inserted, requested, approval, signedPriorStatus } = options;
+  if (approval === null) {
+    return inserted;
+  }
+  const approved = approveFact(db, inserted.id, approval);
+  if (approved === undefined) {
+    throw new Error(`exportImport: approveFact failed to read back fact ${inserted.id}`);
+  }
+  if (approved.status !== requested && liveStatusFor(approved, requested) === requested) {
+    // Passes the signed prior_status: unset, the transition would record the held pending row instead.
+    setStatusWithAudit(db, approved.id, requested, "json_import_approved", "approved by a verified export trust tag", {
+      priorStatus: signedPriorStatus,
+    });
+  }
+  return getFactById(db, approved.id) ?? approved;
 }
 
 /** A pre-decided skip outcome (duplicate or secret) whose audit row is deferred into the import transaction so it can never outlive a rollback of that same transaction. */
@@ -575,7 +658,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
     readonly newFact: NewFact & { id: string };
     readonly supersededByRaw: string | null;
     readonly untrusted?: UntrustedRow;
-    readonly approvedByReview: boolean;
+    readonly approval: "review" | "import" | null;
   }[] = [];
   const skips: PlannedSkip[] = [];
   const seenIds = new Set<string>();
@@ -620,16 +703,21 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       });
       return;
     }
-    const verified = entry.trust !== undefined && verifyRowTag(trustKey, entry.trust.row, entry.trust.tag);
     const requestedStatus = entry.newFact.status ?? null;
-    const distrusted = verified || options.trust === true ? null : distrustFact(entry.newFact);
-    const landing = distrusted === null ? entry.newFact : distrusted.fact;
+    const trusted = trustedCandidate({
+      newFact: entry.newFact,
+      trust: entry.trust,
+      trustKey,
+      trustOption: options.trust,
+      rebind: entry.rebind,
+    });
+    const landing = trusted.landing;
     toInsert.push({
       index,
       newFact: stripImportedEmbeddings && landing.embedding !== null ? { ...landing, embedding: null } : landing,
       supersededByRaw: entry.supersededByRaw,
-      ...(distrusted !== null ? { untrusted: { dropped: distrusted.dropped, requestedStatus } } : {}),
-      approvedByReview: verified && entry.trust?.row.approved_by === "review" && entry.newFact.source_type === "derived",
+      ...(trusted.distrusted !== null ? { untrusted: { dropped: trusted.distrusted.dropped, requestedStatus } } : {}),
+      approval: trusted.approval,
     });
   });
 
@@ -643,7 +731,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
       insertAuditLog(db, { event: skip.event, factId: skip.factId, detail: skip.detail });
     }
     let insertedAnyEmbedding = false;
-    for (const { index, newFact, untrusted, approvedByReview } of toInsert) {
+    for (const { index, newFact, untrusted, approval } of toInsert) {
       // The dedupe check in the classification pass ran before this transaction took the write lock, so a concurrent import can have inserted the same id in between. Re-checking under the lock keeps that case a per-row skip: without it the insert hits the `facts.id` primary key and rolls back this entire batch, so an import that overlaps another by one fact loses every fact it was going to add rather than the one that was already there.
       if (getFactById(db, newFact.id) !== undefined) {
         lateDuplicates.add(index);
@@ -654,7 +742,7 @@ export function importFromJson(db: Database.Database, options: ImportFromJsonOpt
         });
         continue;
       }
-      const fact = insertScreenedFact(db, newFact, { approvedByReview });
+      const fact = approveImported(db, { inserted: insertScreenedFact(db, newFact), requested: newFact.status ?? "active", approval, signedPriorStatus: newFact.prior_status ?? null });
       if (fact.embedding !== null) {
         insertedAnyEmbedding = true;
       }

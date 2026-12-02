@@ -5,10 +5,12 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:f
 import { dirname, join } from "node:path";
 
 import { takeSnapshot, type Snapshot } from "./backup.js";
-import { openDb } from "./db.js";
+import { insertAuditLog, openDb } from "./db.js";
+import { ELIGIBILITY_HELD_EVENT, holdAuditDetail, restoredEligibility } from "./eligibility.js";
 import { MEM_DB_MODE, MEM_HOME_MODE, restrictPermissions } from "./fileUtils.js";
 import { LATEST_SCHEMA_VERSION } from "./migrations.js";
-import { advanceEpochPast, getEpoch, openStorage } from "./storage.js";
+import { advanceEpochPast, clearApprovals, getEpoch, listFacts, openStorage, type Db } from "./storage.js";
+import { reconcileContradictions, setStatusWithAudit } from "./transitions.js";
 
 /** The snapshot cannot be restored; nothing was changed. */
 export class UnusableSnapshotError extends Error {
@@ -188,8 +190,25 @@ function replaceContents(live: Database.Database, replacedEpoch: number): number
     const list = columns.map(quoteIdentifier).join(", ");
     live.exec(`INSERT INTO main.${quoteIdentifier(table)} (${list}) SELECT ${list} FROM ${RESTORED_SCHEMA}.${quoteIdentifier(table)}`);
   }
+  rescreenRestored(live);
   // The copied `meta` row carries the snapshot's epoch; this moves past it and the replaced store's.
   return advanceEpochPast(live, replacedEpoch);
+}
+
+/** Clears every approval a restore carries, then demotes each circulating row the restore's own screen holds, through the transition path so each writes its `eligibility_held` row; reconciles contradictions and records the restore. */
+function rescreenRestored(live: Db): void {
+  const approvalsCleared = clearApprovals(live);
+  let held = 0;
+  for (const fact of listFacts(live, { status: ["active", "pinned", "contested"] })) {
+    const eligibility = restoredEligibility(fact);
+    if (eligibility.live) {
+      continue;
+    }
+    setStatusWithAudit(live, fact.id, "pending", ELIGIBILITY_HELD_EVENT, holdAuditDetail("pending", fact.status, eligibility.holds));
+    held += 1;
+  }
+  reconcileContradictions(live, "restore");
+  insertAuditLog(live, { event: "restore", factId: null, detail: `approvals cleared: ${String(approvalsCleared)}; held for review: ${String(held)}` });
 }
 
 /** The user tables in `schema` (a fixed name this module owns, never input), SQLite's own excluded. */

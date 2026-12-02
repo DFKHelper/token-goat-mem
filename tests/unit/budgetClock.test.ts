@@ -41,13 +41,13 @@ describe("the budget clock under the test setup", () => {
 
   it("never expires the embedding budget while frozen, even for a backend that answers on a later timer", async () => {
     const slowBackend: EmbeddingBackend = { embed: () => new Promise<Float32Array>((resolve) => setTimeout(() => resolve(new Float32Array([1, 0])), 40)) };
-    const outcome = await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: slowBackend, embeddingTimeoutMs: 1 });
+    const outcome = await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: slowBackend, embeddingTimeoutMs: 1 });
     expect(outcome.embeddingDegraded).toBe(false);
   });
 
   it("still exhausts an embedding budget of 0 while frozen, for a backend that never answers", async () => {
     const hungBackend: EmbeddingBackend = { embed: () => new Promise<Float32Array>(() => undefined) };
-    const outcome = await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: hungBackend, embeddingTimeoutMs: 0 });
+    const outcome = await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: hungBackend, embeddingTimeoutMs: 0 });
     expect(outcome.embeddingDegraded).toBe(true);
   });
 });

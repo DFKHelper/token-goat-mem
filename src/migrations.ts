@@ -132,6 +132,11 @@ function factWhyUp(db: Database.Database): void {
   addColumn(db, "facts", "why", "TEXT");
 }
 
+/** The approval that waives a fact's holds on its approval-bearing fields (src/eligibility.ts), written only by `approveFact` in src/storage.ts. No backfill: a row written before this column existed has no approval, so a row reviewed under the old rules is reviewed again instead of inheriting one it was never given. */
+function approvalUp(db: Database.Database): void {
+  addColumn(db, "facts", "approval", "TEXT CHECK (approval IN ('review','import'))");
+}
+
 /** The audit event and detail wording a narrowing hold wrote before `held_by` existed, frozen here: this step reads rows written by the old code, so it must not follow a later rewording of what src/narrowing.ts writes today. */
 const LEGACY_NARROWING_EVENT = "narrowing_contested";
 const LEGACY_NARROWING_NEWER_ID = /narrowed by newer fact (\S+) \(/u;
@@ -162,6 +167,11 @@ function heldCodifiedCaptureUp(db: Database.Database): void {
   }
 }
 
+/** Serves `listScreenHeldIds`'s event IN (...) lookup, which otherwise scans all of audit_log. */
+function auditLogEventFactIdUp(db: Database.Database): void {
+  db.exec("CREATE INDEX IF NOT EXISTS idx_audit_log_event_fact_id ON audit_log(event, fact_id)");
+}
+
 /** Every migration, in the order `runMigrations` applies them. Version numbers are dense and start at 1. */
 export const MIGRATIONS: readonly MigrationStep[] = [
   { version: 1, name: "baseline", up: baselineUp },
@@ -171,6 +181,8 @@ export const MIGRATIONS: readonly MigrationStep[] = [
   { version: 5, name: "fact_links", up: factLinksUp },
   { version: 6, name: "facts.why", up: factWhyUp },
   { version: 7, name: "facts held_by, codified_by and capture context", up: heldCodifiedCaptureUp },
+  { version: 8, name: "facts.approval", up: approvalUp },
+  { version: 9, name: "audit_log (event, fact_id) index", up: auditLogEventFactIdUp },
 ];
 
 /** The schema version a fully migrated store carries in `PRAGMA user_version`. A store above it was written by a newer mem: this one can open it (`runMigrations` leaves it alone) but must not restore it over the live store, whose newer columns it would silently drop. */

@@ -21,7 +21,8 @@ import {
   REVERSAL_CUES,
   type NarrowingPair,
 } from "../src/narrowing.js";
-import { promotePending, reconcileContradictions, rejectPending, undoReject } from "../src/reviewActions.js";
+import { promotePending, rejectPending, undoReject } from "../src/reviewActions.js";
+import { reconcileContradictions } from "../src/transitions.js";
 import { getFactById, insertFact } from "../src/storage.js";
 import type { Fact, FactKind, FactSourceType } from "../src/types.js";
 import { runCli } from "./support/cli.js";
@@ -58,6 +59,25 @@ function seed(text: string, capturedAt: string, options: SeedOptions = {}): Fact
     ...(options.subject !== undefined ? { subject: options.subject, value: options.value ?? "x" } : {}),
   });
 }
+
+describe("a lag-held older preference is not a live narrowing target", () => {
+  it("leaves a lag-held older derived preference active when a newer user reversal arrives", () => {
+    const older = insertFact(db, {
+      text: BROAD,
+      kind: "preference",
+      scope: "global",
+      source_type: "derived",
+      status: "pending",
+      captured_at: T_OLD,
+      confidence: 0.6,
+    });
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(older.id);
+
+    captureExplicit(db, { text: REVERSED, kind: "preference", root });
+
+    expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+});
 
 /** Ids of every pair the store-wide dry run lists, optionally only those of one tier. */
 function pairsFor(tier?: NarrowingPair["tier"]): string[] {
@@ -227,6 +247,8 @@ describe("findNarrowingPairs: must not hold", () => {
   it("does not hold on a newer fact that did not come from the user", () => {
     const older = seed(BROAD, T_OLD);
     const newer = seed(REVERSED, T_NEW, { source: "derived" });
+    // A derived preference lands pending; promotePending approves it, so it is the live newer fact.
+    promotePending(db, newer.id);
     expect(pairsFor("hold")).toEqual([]);
     expect(pairsFor("report")).toEqual([`${older.id}>${newer.id}`]);
   });
@@ -352,7 +374,13 @@ describe("evaluateNarrowing: each rule alone", () => {
 
   it("holds only a user-sourced newer fact", () => {
     expect(evaluate(REVERSAL_TEXT, OLDER_TEXT, wide("t", 4), terms("t", 4), { newerSource: "user" })?.tier).toBe("hold");
-    expect(evaluate("Use pnpm instead of npm for docs.", "Use npm for docs.", wide("t", 4), terms("t", 4), { newerSource: "derived" })?.tier).toBe("report");
+    const older = seed("Use npm for docs.", T_OLD);
+    const newer = seed("Use pnpm instead of npm for docs.", T_NEW, { source: "derived" });
+    // A derived preference lands pending; promotePending approves it, so the newer fact is live and reports.
+    promotePending(db, newer.id);
+    const live = getFactById(db, newer.id);
+    expect(live?.status).toBe("active");
+    expect(live && evaluateNarrowing(live, older, wide("t", 4), terms("t", 4))?.tier).toBe("report");
   });
 
   it("does not hold when the newer text says keep or still", () => {
@@ -425,6 +453,18 @@ describe("captureExplicit holds only the hold tier", () => {
   });
 });
 
+describe("holdNarrowed skips an older row the gate holds (stored active, not live)", () => {
+  it("returns false and leaves a stored-active derived preference the gate holds unheld", () => {
+    const older = insertFact(db, { text: "Prefer short branch names over long ones.", kind: "preference", scope: "global", source_type: "derived", status: "active" });
+    const newer = insertFact(db, { text: "Use long branch names now, no longer short ones.", kind: "preference", scope: "global", source_type: "user", status: "active" });
+    db.prepare("UPDATE facts SET status = 'active' WHERE id = ?").run(older.id);
+    expect(getFactById(db, older.id)?.status).toBe("active");
+    const pair: NarrowingPair = { older, newer, tier: "hold", sharedTopics: ["branch", "names"], coverage: 1, cues: ["no longer"] };
+    expect(holdNarrowed(db, pair)).toBe(false);
+    expect(getFactById(db, older.id)?.status).toBe("active");
+  });
+});
+
 describe("a narrowing hold survives contradiction reconciliation (assumption A5)", () => {
   function hold(): string {
     const older = seed(BROAD, T_OLD);
@@ -434,7 +474,7 @@ describe("a narrowing hold survives contradiction reconciliation (assumption A5)
 
   it("is not reinstated by reconcileContradictions", () => {
     const id = hold();
-    const updates = reconcileContradictions(db, "epoch_contradiction");
+    const updates = reconcileContradictions(db, "gc");
     expect(updates.map((update) => update.factId)).not.toContain(id);
     expect(getFactById(db, id)?.status).toBe("contested");
   });
@@ -473,7 +513,7 @@ describe("resolving a narrowing hold through review", () => {
     expect(promoted.status).toBe("active");
     expect(promoted.held_by ?? null).toBeNull();
     expect(isNarrowingHold(promoted)).toBe(false);
-    expect(reconcileContradictions(db, "epoch_contradiction").map((update) => update.factId)).not.toContain(id);
+    expect(reconcileContradictions(db, "gc").map((update) => update.factId)).not.toContain(id);
   });
 
   it("reject drops the older fact and keeps held_by", () => {
@@ -492,7 +532,7 @@ describe("resolving a narrowing hold through review", () => {
     expect(restored.status).toBe("contested");
     expect(restored.held_by).toBe(newerId);
     expect(isNarrowingHold(restored)).toBe(true);
-    reconcileContradictions(db, "epoch_contradiction");
+    reconcileContradictions(db, "gc");
     expect(getFactById(db, id)?.status).toBe("contested");
   });
 });

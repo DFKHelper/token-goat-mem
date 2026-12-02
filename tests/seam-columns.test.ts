@@ -1,22 +1,16 @@
-// HAND-DERIVED: the allow-list reasons were read off the named reader sites by hand; both column sets are parsed from source.
+// HAND-DERIVED: the allow-list reason was read off the named reader site by hand; the rowToFact column set is parsed from source.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { FACT_COLUMNS } from "../src/storage.js";
+
 const REPO_ROOT = join(import.meta.dirname, "..");
 
 /** Columns `rowToFact` reads that `queryAllFacts` deliberately leaves out, each with the code that needs it. */
 const ALLOWED_OMISSIONS: Readonly<Record<string, string>> = {
-  embedding: "selected only when withEmbeddings is set, through the ${...} span in queryAllFacts",
-  epoch: "read only by retrieval.ts's epochAfter filter, which the seam never sets",
-  status_changed_at: "read only by cli.ts statusChangedAt, the review and retention clock",
-  last_surfaced_at: "stamped by the seam itself; read only by storage.ts stale-supersede SQL and cli.ts export",
-  terms_checked_at: "read only by storage.ts facet backfill and coverage SQL",
-  sightings: "read only by cli.ts review-queue display and its sort",
-  captured_host: "read only by cli.ts fact export output",
-  captured_model: "read only by cli.ts fact export output",
-  captured_project: "read only by cli.ts fact export output",
+  embedding: "appended by queryAllFacts only when withEmbeddings is set, so the hook path never pulls the blob",
 };
 
 /** The body of one top-level function, from its signature to the first closing brace at column zero. */
@@ -34,19 +28,9 @@ function readColumns(body: string): string[] {
   return [...new Set(names.filter((name) => name !== ""))];
 }
 
-/** Every column in the SELECT list of `queryAllFacts`. Whole-line comments and `${...}` spans are dropped first. */
-function selectedColumns(body: string): string[] {
-  const sql = body
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("//"))
-    .join("\n")
-    .replace(/\$\{[^}]*\}/g, " ");
-  const list = /SELECT\s+([\s\S]*?)\s+FROM\s+facts\b/.exec(sql)?.[1] ?? "";
-  expect(list, "queryAllFacts has no SELECT ... FROM facts").not.toBe("");
-  return list
-    .split(",")
-    .map((item) => item.trim().split(/\s+/)[0] ?? "")
-    .filter((name) => name !== "");
+/** Every column in the shared SELECT list that `queryAllFacts` and every other full-row reader use. */
+function selectedColumns(): string[] {
+  return FACT_COLUMNS.split(",").map((item) => item.trim());
 }
 
 describe("integration seam SELECT covers the columns rowToFact reads", () => {
@@ -55,16 +39,19 @@ describe("integration seam SELECT covers the columns rowToFact reads", () => {
 
   it("derives non-empty column sets from both sources", () => {
     const read = readColumns(functionBody(storageSource, "rowToFact"));
-    const selected = selectedColumns(functionBody(seamSource, "queryAllFacts"));
     expect(read, "rowToFact reads no row columns").toEqual(expect.arrayContaining(["id", "status"]));
-    expect(selected, "queryAllFacts selects no columns").toEqual(expect.arrayContaining(["id", "status"]));
+    expect(selectedColumns(), "FACT_COLUMNS names no columns").toEqual(expect.arrayContaining(["id", "status"]));
+  });
+
+  it("queryAllFacts selects through the shared FACT_COLUMNS list", () => {
+    expect(seamSource, "queryAllFacts does not select FACT_COLUMNS, so its projection can drift from rowToFact").toContain("${FACT_COLUMNS}");
   });
 
   it("selects every column rowToFact reads, apart from the named omissions", () => {
     const read = readColumns(functionBody(storageSource, "rowToFact"));
-    const selected = new Set(selectedColumns(functionBody(seamSource, "queryAllFacts")));
+    const selected = new Set(selectedColumns());
     const missing = read.filter((column) => !selected.has(column) && !Object.hasOwn(ALLOWED_OMISSIONS, column));
-    expect(missing, "queryAllFacts does not select these columns that rowToFact reads").toEqual([]);
+    expect(missing, "FACT_COLUMNS does not select these columns that rowToFact reads").toEqual([]);
   });
 
   it("keeps every allow-list entry a column that rowToFact still reads", () => {

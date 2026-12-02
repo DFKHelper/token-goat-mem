@@ -18,9 +18,11 @@ import {
   openStorage,
   persistAnchorVerdicts,
   prefetchAnchorCache,
-  recordReadTimeHold,
-  unpackEmbedding,
+  rowToFact,
+  FACT_COLUMNS,
   type BufferedAnchorVerdict,
+  listScreenHeldIds,
+  type FactRow,
 } from "./storage.js";
 import { resolveDbPath, type OpenDbOptions } from "./db.js";
 import { hashFactText } from "./factText.js";
@@ -334,6 +336,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   let entityOverlap: ReadonlyMap<string, number>;
   let graphScores: ReadonlyMap<string, number>;
   let anchorCacheSnapshot: ReadonlyMap<string, { verdict: AnchorVerdict; witness: string | null }>;
+  let screenHeldIds: ReadonlySet<string>;
   // Decided before the fact query, not after, because it decides the query's row shape: an embedding BLOB is a few kilobytes per fact, and pulling one store-wide inside a ~150ms budget for a signal that is switched off on every install without a configured endpoint is exactly the kind of cost that turns a healthy response into a truncated one. The share-of-remaining-budget rule is EMBEDDING_BUDGET_SHARE's; below MIN_EMBEDDING_BUDGET_MS there is no longer enough time for a round trip and the backend is not wired at all.
   const embeddingBudgetMs = Math.min(DEFAULT_EMBEDDING_TIMEOUT_MS, Math.floor((budgetMs - (budgetNow() - start)) * EMBEDDING_BUDGET_SHARE));
   let embeddingBackend: EmbeddingBackend | null;
@@ -367,6 +370,7 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
     }
     // One indexed lookup per evaluation root (`root` is a primary-key prefix) on the connection already open, for the same reason as every other read in this block: `retrieve()` below must not hold a DB handle across its embedding round trip, so whatever `anchor_cache` already knows has to be read now or not at all. Keyed on `anchorRootsFor` rather than `root` alone -- this is the hook path, so the monorepo case it covers (a `path` fact reached from the repository root, evaluated against its own `captureRoot`) is the common one here, not an edge.
     anchorCacheSnapshot = prefetchAnchorCache(db, anchorRootsFor(allFacts, root));
+    screenHeldIds = listScreenHeldIds(db);
   } finally {
     db.close();
   }
@@ -377,12 +381,13 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   const anchorCacheStore = createBufferedAnchorCacheStore(anchorCacheSnapshot);
 
   const anchorTimeBudgetMs = anchorBudgetFor(budgetMs - (budgetNow() - start));
-  const { results, withheldCount, zeroSignal, embeddingDegraded, anchorBudgetHits, readTimeHolds } = await retrieve(scoped, {
+  const { results, withheldCount, zeroSignal, embeddingDegraded, anchorBudgetHits } = await retrieve(scoped, {
     query: options.query ?? "",
     root,
     poolIsInScope: true,
     hintFormat: true,
     limit: HINT_FORMAT_RECALL_LIMIT,
+    screenHeldIds,
     anchorCacheStore,
     // The `UserPromptSubmit` hook path (`mem recall --hint-format --hook-stdin`) sends every user prompt through here as `query` -- the same screen-before-send invariant `retrieve()` applies to that query has to see this project's own `.mem/allowlist`, not an empty one.
     secretAllowlist: loadAllowlist(root),
@@ -402,13 +407,12 @@ async function buildHintFormatUnsafe(options: HintFormatOptions, start: number):
   });
 
   const recordEmission = (factIds: readonly string[], openOptions: OpenDbOptions = {}): void => {
-    const holds = scoped.filter((fact) => readTimeHolds.includes(fact.id));
     if (sessionId !== undefined) {
       // Logs to `recall_log` and stamps `facts.last_surfaced_at` together, in one transaction. `stable` is deliberately not consulted here: it is an output-ordering override, and a fact emitted under it was emitted -- suppressing the log would make `--delta` repeat facts the consumer already holds and make `mem used` report them as never surfaced.
-      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions, holds, options.model);
+      recordSurfaced(options.dbPath ?? resolveDbPath(), sessionId, factIds, now, anchorCacheStore.buffer, openOptions, options.model);
     } else {
       // No session id to log a `recall_log` row against: still stamp the durable mark so stale-supersede never treats an emitted fact as never-surfaced.
-      markSurfaced(options.dbPath ?? resolveDbPath(), factIds, now, anchorCacheStore.buffer, openOptions, holds);
+      markSurfaced(options.dbPath ?? resolveDbPath(), factIds, now, anchorCacheStore.buffer, openOptions);
     }
   };
 
@@ -492,10 +496,9 @@ function recordSurfaced(
   now: Date,
   anchorVerdicts: ReadonlyMap<string, BufferedAnchorVerdict>,
   openOptions: OpenDbOptions,
-  holds: readonly Fact[],
   model?: string
 ): void {
-  if (factIds.length === 0 && anchorVerdicts.size === 0 && holds.length === 0) {
+  if (factIds.length === 0 && anchorVerdicts.size === 0) {
     return;
   }
   try {
@@ -503,9 +506,6 @@ function recordSurfaced(
     try {
       insertRecallLog(db, sessionId, factIds, now.toISOString(), model ?? null);
       persistAnchorVerdicts(db, anchorVerdicts);
-      for (const fact of holds) {
-        recordReadTimeHold(db, fact);
-      }
     } finally {
       db.close();
     }
@@ -520,10 +520,9 @@ function markSurfaced(
   factIds: readonly string[],
   now: Date,
   anchorVerdicts: ReadonlyMap<string, BufferedAnchorVerdict>,
-  openOptions: OpenDbOptions,
-  holds: readonly Fact[]
+  openOptions: OpenDbOptions
 ): void {
-  if (factIds.length === 0 && anchorVerdicts.size === 0 && holds.length === 0) {
+  if (factIds.length === 0 && anchorVerdicts.size === 0) {
     return;
   }
   try {
@@ -531,9 +530,6 @@ function markSurfaced(
     try {
       markFactsSurfaced(db, factIds, now.toISOString());
       persistAnchorVerdicts(db, anchorVerdicts);
-      for (const fact of holds) {
-        recordReadTimeHold(db, fact);
-      }
     } finally {
       db.close();
     }
@@ -542,70 +538,16 @@ function markSurfaced(
   }
 }
 
-interface RawFactRow {
-  readonly id: string;
-  readonly text: string;
-  readonly kind: FactKind;
-  readonly subject: string | null;
-  readonly value: string | null;
-  readonly scope: Fact["scope"];
-  readonly scopeRoot: string | null;
-  readonly scopeRepo: string | null;
-  readonly captureRoot: string | null;
-  readonly source_type: Fact["source_type"];
-  readonly source_ref: string | null;
-  readonly why: string | null;
-  readonly captured_at: string;
-  readonly anchor: string | null;
-  readonly status: Fact["status"];
-  readonly confidence: number;
-  readonly prior_status: Fact["status"] | null;
-  readonly held_by: string | null;
-  readonly codified_by: string | null;
-  readonly embedding?: Buffer | null;
-}
 
 /** Every fact in the store, as `Fact`s. `withEmbeddings` is off unless an embedding backend was actually resolved: the BLOB column is kilobytes per row and this path reads the whole table under a ~150ms budget, so it is selected only when something is going to compare it. With it off, every fact carries `embedding: null` and retrieval's embedding list stays empty -- which is the behaviour that shipped before a backend existed at all. */
-function queryAllFacts(db: ReturnType<typeof openStorage>, withEmbeddings = false): Fact[] {
+export function queryAllFacts(db: ReturnType<typeof openStorage>, withEmbeddings = false): Fact[] {
+  // The column list and the decoder are storage.ts's (`FACT_COLUMNS`, `rowToFact`), so a column any reader needs reaches this path too.
   const rows = db
-    .prepare<
-      [],
-      RawFactRow
-    >(
-      // `prior_status` is not decoration here: `resolveContradictions` reinstates a fact whose rival is gone and restores `prior_status` when that fact was `pinned` before it was contested. Selecting without the column made every reinstatement in the hint path land on `active`, quietly stripping a pinned fact of its decay exemption on the one surface another tool consumes programmatically. `scope_repo` had the same defect once already fixed here: omitting it left every project fact invisible to a second clone or worktree of the same repository, because `isInScope` falls back to `identityMatches(undefined, root)`, which is always false. General rule: any `facts` column that a reader downstream of this function depends on -- directly or through a helper like `isInScope` or `resolveContradictions` -- must be added to this SELECT, or it silently reads as absent on this path only, with the CLI's own SELECT (storage.ts) unaffected.
-      `SELECT id, text, kind, subject, value, scope, scope_root as scopeRoot, scope_repo as scopeRepo,
-              capture_root as captureRoot, source_type, source_ref, why, captured_at, anchor, status, confidence,
-              prior_status, held_by, codified_by${withEmbeddings ? ", embedding" : ""}
-       FROM facts`
-    )
+    .prepare<[], FactRow>(`SELECT ${FACT_COLUMNS}${withEmbeddings ? ", embedding" : ""} FROM facts`)
     .all();
-  return rows.map(toFact);
+  return rows.map(rowToFact);
 }
 
-function toFact(row: RawFactRow): Fact {
-  return {
-    id: row.id,
-    text: row.text,
-    kind: row.kind,
-    subject: row.subject,
-    value: row.value,
-    scope: row.scope,
-    scopeRoot: row.scopeRoot,
-    scopeRepo: row.scopeRepo,
-    captureRoot: row.captureRoot,
-    source_type: row.source_type,
-    source_ref: row.source_ref,
-    why: row.why,
-    captured_at: row.captured_at,
-    anchor: row.anchor,
-    status: row.status,
-    confidence: row.confidence,
-    prior_status: row.prior_status,
-    held_by: row.held_by,
-    codified_by: row.codified_by,
-    embedding: row.embedding === undefined || row.embedding === null ? null : unpackEmbedding(row.embedding),
-  };
-}
 
 function isInScope(fact: Fact, root: string, contextFiles: readonly string[]): boolean {
   if (fact.scope === "global") {

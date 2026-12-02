@@ -12,6 +12,7 @@ import {
   getEntityKeysByFact,
   getEntityOverlapForQuery,
   insertFact,
+  listScreenHeldIds,
   openStorage,
   prefetchAnchorCache,
 } from "../src/storage.js";
@@ -110,6 +111,7 @@ export function buildPipelineContext(dbPath: string, facts: readonly EvalFact[],
       anchorTimeBudgetMs: Number.POSITIVE_INFINITY,
       anchorCacheStore,
       factEntityKeys,
+      screenHeldIds: listScreenHeldIds(db),
       ...(entityOverlap.size > 0 ? { entityOverlap } : {}),
       ...(graphScores.size > 0 ? { graphScores } : {}),
     };

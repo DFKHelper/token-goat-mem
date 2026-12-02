@@ -3,11 +3,12 @@
 import type Database from "better-sqlite3";
 
 import { comparabilityKey, jaccard, topicKeys } from "./consolidate.js";
-import { computeProjectIdentityGroups, holderCounts, isNarrowingHold, reinstatedStatus } from "./contradiction.js";
-import { insertAuditLog } from "./db.js";
+import { computeProjectIdentityGroups, holdReleased, isNarrowingHold, reinstatedStatus } from "./contradiction.js";
 import { extractFacets } from "./facets.js";
 import { recallScopeCovers } from "./projectIdentity.js";
-import { getFactById, listFacts, reinstatementStatus, setFactStatus } from "./storage.js";
+import { isLiveFact } from "./eligibility.js";
+import { getFactById, isHeldByScreen, listFacts } from "./storage.js";
+import { setStatusWithAudit } from "./transitions.js";
 import type { Fact } from "./types.js";
 
 /** Audit event written on the older fact when a newer one narrows it. */
@@ -210,7 +211,7 @@ function compareCaptured(a: Fact, b: Fact): number {
 
 /** The live pool the pass reads: active and pinned unkeyed preferences (a pinned newer fact may narrow; a pinned older one is never touched, see {@link evaluateNarrowing}). */
 function livePreferences(db: Database.Database): Fact[] {
-  return listFacts(db, { kind: "preference", status: ["active", "pinned"] }).filter(isUnkeyedPreference);
+  return listFacts(db, { kind: "preference", status: ["active", "pinned"] }).filter((fact) => isLiveFact(fact) && isUnkeyedPreference(fact));
 }
 
 /** Dry run: every narrowing pair in the store, nothing written. */
@@ -242,30 +243,31 @@ export function formatNarrowingPairs(pairs: readonly NarrowingPair[]): string {
   return lines.join("\n");
 }
 
-/** Holds `pair.older` as contested, with an audit row naming `pair.newer`. Only a `hold` tier pair is written; a `report` pair is refused here too, so no caller can hold one by passing it in. The write is skipped when the older fact is no longer plain `active` or no longer unkeyed, so a stale pair never overwrites a status another writer just set. Returns whether it applied. */
+/** Holds `pair.older` contested for a hold-tier pair while live, active and unkeyed; returns if applied. */
 export function holdNarrowed(db: Database.Database, pair: NarrowingPair): boolean {
   if (pair.tier !== "hold") {
     return false;
   }
   const current = getFactById(db, pair.older.id);
-  if (current === undefined || current.status !== "active" || !isUnkeyedPreference(current)) {
+  if (current === undefined || current.status !== "active" || !isUnkeyedPreference(current) || !isLiveFact(current)) {
     return false;
   }
-  setFactStatus(db, current.id, "contested", { heldBy: pair.newer.id });
-  insertAuditLog(db, {
-    event: NARROWING_EVENT,
-    factId: current.id,
-    detail:
-      `held contested: narrowed by newer fact ${pair.newer.id} (shared topics: ${pair.sharedTopics.length}, cues: ${pair.cues.join(", ")}); ` +
+  setStatusWithAudit(
+    db,
+    current.id,
+    "contested",
+    NARROWING_EVENT,
+    `held contested: narrowed by newer fact ${pair.newer.id} (shared topics: ${pair.sharedTopics.length}, cues: ${pair.cues.join(", ")}); ` +
       `resolve with \`mem review --promote ${current.id}\` to keep it or \`--reject\` to drop it`,
-  });
+    { heldBy: pair.newer.id }
+  );
   return true;
 }
 
 /** Audit event written on a held fact when its hold is released because the newer fact no longer holds it. */
 export const NARROWING_RELEASED_EVENT = "narrowing_released";
 
-/** Persisted release: every stored hold whose holder no longer counts (gone, retired, pending, codified or expired, per `usable`) or whose pair, re-evaluated against the live pool, no longer reaches the hold tier (the holder was edited, rescoped, or lost its user source) goes back to the status it held before, with an audit row. Read-time recall already ignores the first group (`releaseLapsedHoldsIn`); this keeps the stored status, `mem review` and `mem epoch --gc` in step, and is the only place an edit of the holder is noticed. A hold whose holder is alive, unchanged and in scope is never touched. Returns the ids released. */
+/** Releases lapsed holds to pending while screen-held, else to the pre-hold status; returns ids released. */
 export function releaseLapsedHolds(db: Database.Database, usable: (holder: Fact) => boolean): string[] {
   const holds = listFacts(db, { status: "contested" }).filter(isNarrowingHold);
   if (holds.length === 0) {
@@ -277,8 +279,8 @@ export function releaseLapsedHolds(db: Database.Database, usable: (holder: Fact)
   for (const held of holds) {
     const holder = getFactById(db, held.held_by as string);
     let reason: string | null = null;
-    if (!holderCounts(holder, usable)) {
-      reason = "its holder is gone, retired or no longer recalled";
+    if (holdReleased(holder, usable)) {
+      reason = "its holder is gone, retired, held or no longer recalled";
     } else {
       const holderInPool = pool.find((fact) => fact.id === holder?.id);
       const asActive: Fact = { ...held, status: "active" };
@@ -292,8 +294,7 @@ export function releaseLapsedHolds(db: Database.Database, usable: (holder: Fact)
     if (reason === null) {
       continue;
     }
-    setFactStatus(db, held.id, reinstatementStatus(db, held.id, reinstatedStatus(held)));
-    insertAuditLog(db, { event: NARROWING_RELEASED_EVENT, factId: held.id, detail: `released hold held by ${held.held_by}: ${reason}` });
+    setStatusWithAudit(db, held.id, isHeldByScreen(db, held.id, { injectionShapedOnly: true }) ? "pending" : reinstatedStatus(held), NARROWING_RELEASED_EVENT, `released hold held by ${held.held_by}: ${reason}`);
     released.push(held.id);
   }
   return released;

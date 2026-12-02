@@ -8,13 +8,15 @@ import { getEpoch, writeEpoch } from "./epoch.js";
 import type { EmbeddingMeta } from "./embeddings.js";
 import { extractFacets, normalizeTermKey, type FactFacets } from "./facets.js";
 import { hashFactText, normalizeFactText } from "./factText.js";
-import { holdReasonFor, injectionHoldFor, INJECTION_HOLD_EVENT, type HoldReason, uncoveredFieldHold } from "./injectionScreen.js";
+import { ELIGIBILITY_HELD_EVENT, eligibilityOf, holdAuditDetail, holdReasons, insertCandidate, liveStatusFor } from "./eligibility.js";
+import { holdReasonFor, INJECTION_HOLD_EVENT } from "./injectionScreen.js";
+import type { HoldReason } from "./injectionScreen.js";
 import { normalizePath } from "./pathUtils.js";
 import { runMigrations } from "./migrations.js";
 import type { Fact, FactFilter, FactLink, FactUpdate, NewFact, NewSource, Source, FactStatus } from "./types.js";
 
 /** Connection type, borrowed from db.ts's own return type rather than importing better-sqlite3's types directly -- keeps this module's public surface in lockstep with whatever db.ts actually opens. */
-type Db = ReturnType<typeof openDb>;
+export type Db = ReturnType<typeof openDb>;
 
 export { getEpoch };
 
@@ -178,11 +180,8 @@ export function findReaffirmableFact(db: Db, candidate: NewFact): Fact | undefin
   const subject = candidate.subject === undefined || candidate.subject === null ? null : normalizeSubject(candidate.subject);
   const candidateScopeRoot = candidate.scopeRoot ?? null;
   const candidateScopeRepo = candidate.scopeRepo ?? null;
-  const rows = db
-    .prepare<[string, string], FactRow>(
-      "SELECT * FROM facts WHERE kind = ? AND scope = ? AND status IN ('active', 'pinned')"
-    )
-    .all(candidate.kind, candidate.scope);
+  // A restatement-dedupe identity, not a liveness decision: a held row is still the dedupe target.
+  const rows = db.prepare<[string, string], FactRow>("SELECT * FROM facts WHERE kind = ? AND scope = ? AND status IN ('active', 'pinned')").all(candidate.kind, candidate.scope);
   return rows.map(rowToFact).find((fact) => reaffirmMatch(fact, candidate, wanted, subject, candidateScopeRoot, candidateScopeRepo));
 }
 
@@ -228,6 +227,46 @@ export interface RestatementUpdates {
   readonly sourceType?: Fact["source_type"];
 }
 
+/** The fields an approval waives holds on (src/eligibility.ts's APPROVAL_BEARING_FIELDS). */
+type ApprovalBearing = Pick<Fact, "text" | "subject" | "value" | "kind" | "source_type">;
+
+/** Whether a write that takes a fact from `before` to `after` moves an approval-bearing field, so the approval lapses with it. */
+function approvalLapses(before: ApprovalBearing, after: ApprovalBearing): boolean {
+  return (
+    before.text !== after.text ||
+    before.subject !== after.subject ||
+    before.value !== after.value ||
+    before.kind !== after.kind ||
+    before.source_type !== after.source_type
+  );
+}
+
+/** The text, subject and value `updateFact` stores, each `undefined` when the patch leaves that field alone, normalized the way the columns hold them. */
+interface StoredContent {
+  readonly text: string | undefined;
+  readonly subject: string | null | undefined;
+  readonly value: string | null | undefined;
+}
+
+function storedContentOf(patch: FactUpdate): StoredContent {
+  return {
+    text: patch.text?.trim(),
+    subject: patch.subject === undefined ? undefined : patch.subject === null ? null : normalizeSubject(patch.subject),
+    value: patch.value === undefined ? undefined : patch.value === null ? null : patch.value.trim(),
+  };
+}
+
+/** The approval-bearing fields of `before` once `stored` lands on it. */
+function approvalFieldsAfter(before: Fact, stored: StoredContent): ApprovalBearing {
+  return {
+    text: stored.text ?? before.text,
+    subject: stored.subject === undefined ? before.subject : stored.subject,
+    value: stored.value === undefined ? before.value : stored.value,
+    kind: before.kind,
+    source_type: before.source_type,
+  };
+}
+
 /** Restarts a fact's clock: `captured_at` moves to now and confidence is restored to full. `captured_at` is what time-decay measures age against and what contradiction resolution breaks ties on, so this is the whole substance of a reaffirmation -- the fact was true then and is true again now, and it should rank and decay as though it had just been stated. Narrow on purpose rather than a `captured_at` field on {@link FactUpdate}: that clock decides decay and precedence, and `mem edit` has no business moving it. Also applies `updates.anchor`/`updates.sourceRef`/`updates.why` when the caller restates the same fact carrying a new one. The user's latest statement wins, for the same reason `captured_at` and `confidence` already refresh here: `mem remember "uses pnpm"` followed by `mem remember "uses pnpm" --anchor "file-exists pnpm-lock.yaml"` used to print "reaffirmed" while silently discarding the anchor, leaving the fact caveated `unverified` forever with no way to ever reach `contradicted`. An `updates` field left `undefined` means the incoming capture carried nothing for that field -- the existing value (including an existing anchor) is left untouched, never cleared. */
 export function reaffirmFact(
   db: Db,
@@ -236,6 +275,7 @@ export function reaffirmFact(
   updates: RestatementUpdates = {}
 ): Fact | undefined {
   const tx = db.transaction((): Fact | undefined => {
+    const before = getFactById(db, id);
     const epoch = bumpEpoch(db);
     const sets = ["captured_at = ?", "confidence = 1.0", "epoch = ?"];
     const params: unknown[] = [at.toISOString(), epoch];
@@ -254,6 +294,9 @@ export function reaffirmFact(
     if (updates.sourceType !== undefined) {
       sets.push("source_type = ?");
       params.push(updates.sourceType);
+    }
+    if (before !== undefined && approvalLapses(before, { ...before, source_type: updates.sourceType ?? before.source_type })) {
+      sets.push("approval = NULL");
     }
     params.push(id);
     const changed = db.prepare(`UPDATE facts SET ${sets.join(", ")} WHERE id = ?`).run(...params).changes;
@@ -281,7 +324,7 @@ export function unpackEmbedding(blob: Buffer): Float32Array {
 }
 
 /** Raw `facts` row shape, matching db.ts's `FACTS_SCHEMA` column-for-column. Internal to this module; callers see `Fact` (src/types.ts). */
-interface FactRow {
+export interface FactRow {
   id: string;
   text: string;
   kind: string;
@@ -297,7 +340,7 @@ interface FactRow {
   anchor: string | null;
   status: string;
   confidence: number;
-  embedding: Buffer | null;
+  embedding?: Buffer | null;
   epoch: number;
   status_changed_at: string | null;
   prior_status: string | null;
@@ -311,9 +354,14 @@ interface FactRow {
   captured_host: string | null;
   captured_model: string | null;
   captured_project: string | null;
+  approval: string | null;
 }
 
-function rowToFact(row: FactRow): Fact {
+/** The `facts` columns `rowToFact` decodes, as one SELECT list. Every reader that is not `SELECT *` takes its list from here (integration-seam.ts's `queryAllFacts` does), so a column one reader needs cannot read as absent on that path only. `embedding` is left out: a caller that compares vectors appends it itself. */
+export const FACT_COLUMNS = "id, text, kind, subject, value, scope, scope_root, scope_repo, capture_root, source_type, source_ref, captured_at, anchor, status, confidence, epoch, status_changed_at, prior_status, last_surfaced_at, terms_checked_at, sightings, why, held_by, codified_by, captured_host, captured_model, captured_project, approval";
+
+/** Decodes one `facts` row (`FACT_COLUMNS`, optionally with `embedding`) into a `Fact`. */
+export function rowToFact(row: FactRow): Fact {
   return {
     id: row.id,
     text: row.text,
@@ -331,7 +379,7 @@ function rowToFact(row: FactRow): Fact {
     why: row.why,
     status: row.status as Fact["status"],
     confidence: row.confidence,
-    embedding: row.embedding === null ? null : unpackEmbedding(row.embedding),
+    embedding: row.embedding === undefined || row.embedding === null ? null : unpackEmbedding(row.embedding),
     epoch: row.epoch,
     status_changed_at: row.status_changed_at,
     prior_status: row.prior_status as FactStatus | null,
@@ -343,6 +391,7 @@ function rowToFact(row: FactRow): Fact {
     captured_host: row.captured_host,
     captured_model: row.captured_model,
     captured_project: row.captured_project,
+    approval: row.approval as "review" | "import" | null,
   };
 }
 
@@ -354,14 +403,15 @@ function getFactRow(db: Db, id: string): FactRow | undefined {
 export function insertFact(db: Db, fact: NewFact): Fact {
   const id = fact.id ?? randomUUID();
   const capturedAt = fact.captured_at ?? new Date().toISOString();
-  const status = fact.status ?? "active";
   const confidence = fact.confidence ?? 1.0;
   const subject = fact.subject === undefined || fact.subject === null ? null : normalizeSubject(fact.subject);
+  // The eligibility gate judges the row before it exists: a held active or pinned request lands pending.
+  const status = liveStatusFor(insertCandidate({ ...fact, subject }), fact.status ?? "active");
   const embeddingBlob = fact.embedding === undefined || fact.embedding === null ? null : packEmbedding(fact.embedding);
 
   const insert = db.prepare(
-    `INSERT INTO facts (id, text, kind, subject, value, scope, scope_root, scope_repo, capture_root, source_type, source_ref, captured_at, anchor, status, confidence, embedding, epoch, status_changed_at, prior_status, last_surfaced_at, terms_checked_at, sightings, text_hash, why, held_by, codified_by, captured_host, captured_model, captured_project)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO facts (id, text, kind, subject, value, scope, scope_root, scope_repo, capture_root, source_type, source_ref, captured_at, anchor, status, confidence, embedding, epoch, status_changed_at, prior_status, last_surfaced_at, terms_checked_at, sightings, text_hash, why, held_by, codified_by, captured_host, captured_model, captured_project, approval)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
   );
 
   const tx = db.transaction((): void => {
@@ -401,6 +451,7 @@ export function insertFact(db: Db, fact: NewFact): Fact {
       fact.captured_host ?? null,
       fact.captured_model ?? null,
       fact.captured_project ?? null
+      // approval is not in the bound list: it is NULL on every insert and only approveFact writes it.
     );
     replaceFactTermsInternal(db, id, extractFacets(fact.text), false);
   });
@@ -414,24 +465,16 @@ export function insertFact(db: Db, fact: NewFact): Fact {
   return rowToFact(row);
 }
 
-/** What the screen does to `fact` on insert: the hold reason (or `null`), the status asked for, and whether the status is pushed to `pending`. Shared with `mem import --dry-run` so its report cannot drift from the write. An approved row is screened only on the fields its trust tag does not cover (`why`, `anchor`): a person already released the text in `mem review`, and a verified export (src/exportTrust.ts) says so. */
-export function screenOnInsert(fact: NewFact, approvedByReview: boolean): { readonly hold: HoldReason | null; readonly requested: FactStatus; readonly heldBack: boolean } {
-  const hold = approvedByReview ? uncoveredFieldHold(fact) : (holdReasonFor(fact) ?? uncoveredFieldHold(fact));
+/** `insertFact` plus the audit row `mem review` reads for a held insert: the eligibility gate (`insertFact`) stores an active or pinned request `pending` when a hold applies, and that hold is recorded here naming every reason. The raw `insertFact` stays the storage primitive for seeding and tests, and `tests/injectionScreen.test.ts` pins that no other `src/` file calls it. */
+export function insertScreenedFact(db: Db, fact: NewFact): Fact {
   const requested = fact.status ?? "active";
-  return { hold, requested, heldBack: hold !== null && (requested === "active" || requested === "pinned") };
-}
-
-/** `insertFact` behind the prompt-injection screen (src/injectionScreen.ts): the one write every capture path uses (`capture.ts`'s `writeFact`, which `mem remember`, `mem suggest`, `mem scan-session` and `mem import --from-md` all reach, and `exportImport.ts`). A non-user fact that is injection-shaped, or an imperative preference, requested `active` or `pinned` is stored `pending` instead and gets an audit row `mem review` shows; a user-source fact is stored exactly as asked. The raw `insertFact` stays the storage primitive for seeding and tests, and `tests/injectionScreen.test.ts` pins that no other `src/` file calls it. */
-export function insertScreenedFact(db: Db, fact: NewFact, options: { readonly approvedByReview?: boolean } = {}): Fact {
-  const { hold, requested, heldBack } = screenOnInsert(fact, options.approvedByReview === true);
   const tx = db.transaction((): Fact => {
-    const stored = insertFact(db, heldBack ? { ...fact, status: "pending" } : fact);
-    if (hold !== null) {
+    const stored = insertFact(db, fact);
+    const eligibility = eligibilityOf(stored);
+    if (!eligibility.live) {
       // The reason names the shapes, never the matched text.
-      insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${heldBack ? `held pending instead of ${requested}` : `stored ${stored.status}`}: ${hold.reason}` });
-    }
-    if (options.approvedByReview === true && !heldBack) {
-      insertAuditLog(db, { event: "review_promote", factId: stored.id, detail: "approval restored from a verified export: approved by review" });
+      const landed = stored.status === requested ? `stored ${stored.status}` : `held ${stored.status} instead of ${requested}`;
+      insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: stored.id, detail: `${landed}: ${holdReasons(eligibility.holds)}` });
     }
     return stored;
   });
@@ -444,70 +487,51 @@ const HOLD_RELEASE_EVENTS: readonly string[] = ["review_promote", "capture_reaff
 /** The marker `holdReasonFor` writes into the hold detail when an injection shape matched (as opposed to the imperative-needs-a-user-source rule). */
 const INJECTION_SHAPED_MARKER = "injection-shaped";
 
-/** Whether the injection screen holds `factId` and no person has released it since: the newest `capture_held_injection` row has no later promote. With `injectionShapedOnly`, only a hold that named an injection shape counts, so a preference held just for its non-user source stays releasable by `mem remember`. */
-export function isHeldByScreen(db: Db, factId: string, options: { readonly injectionShapedOnly?: boolean } = {}): boolean {
+/** Whether the injection screen holds `factId` and no person has released it since: a hold row (`capture_held_injection` from an insert, `eligibility_held` from an update) stands until a release event. With `injectionShapedOnly`, only a hold that named an injection shape counts, so a preference held just for its non-user source stays releasable by `mem remember`. */
+export function isHeldByScreen(db: Db, factId: string, options: ScreenHoldOptions = {}): boolean {
   const rows = db
-    .prepare<[string], { event: string; detail: string | null }>("SELECT event, detail FROM audit_log WHERE fact_id = ? ORDER BY rowid")
+    .prepare<[string], ScreenHoldRow>("SELECT event, detail FROM audit_log WHERE fact_id = ? ORDER BY rowid")
     .all(factId);
-  let held = false;
+  return rows.reduce((held, row) => stepScreenHold(held, row, options), false);
+}
+
+/** An audit row as the screen-hold fold reads it: its event and detail text. */
+interface ScreenHoldRow {
+  readonly event: string;
+  readonly detail: string | null;
+}
+
+/** Screen-hold options: `injectionShapedOnly` counts only holds whose detail names an injection shape. */
+interface ScreenHoldOptions {
+  readonly injectionShapedOnly?: boolean;
+}
+
+/** One audit row's effect on a fact's screen hold: hold sets it, release clears it, others leave it. */
+function stepScreenHold(held: boolean, row: ScreenHoldRow, options: ScreenHoldOptions): boolean {
+  if (row.event === INJECTION_HOLD_EVENT || row.event === ELIGIBILITY_HELD_EVENT) {
+    // Sticky: a later derived hold must not clear an earlier injection hold that no person has released.
+    return held || options.injectionShapedOnly !== true || (row.detail ?? "").includes(INJECTION_SHAPED_MARKER);
+  }
+  return HOLD_RELEASE_EVENTS.includes(row.event) ? false : held;
+}
+
+/** Every fact id the screen holds (injection-shaped rule), from one audit scan folded like isHeldByScreen. */
+export function listScreenHeldIds(db: Db): ReadonlySet<string> {
+  const events = [INJECTION_HOLD_EVENT, ELIGIBILITY_HELD_EVENT, ...HOLD_RELEASE_EVENTS];
+  const rows = db
+    .prepare<string[], ScreenHoldRow & { readonly fact_id: string }>(
+      `SELECT fact_id, event, detail FROM audit_log WHERE event IN (${events.map(() => "?").join(", ")}) ORDER BY fact_id, rowid`
+    )
+    .all(...events);
+  const held = new Set<string>();
   for (const row of rows) {
-    if (row.event === INJECTION_HOLD_EVENT) {
-      held = options.injectionShapedOnly !== true || (row.detail ?? "").includes(INJECTION_SHAPED_MARKER);
-    } else if (HOLD_RELEASE_EVENTS.includes(row.event)) {
-      held = false;
+    if (stepScreenHold(held.has(row.fact_id), row, { injectionShapedOnly: true })) {
+      held.add(row.fact_id);
+    } else {
+      held.delete(row.fact_id);
     }
   }
   return held;
-}
-
-/** Records the read-time hold a recall applied to `fact` (ruling 118): one `capture_held_injection` row, unless the fact already carries an unreleased hold, so a repeat recall writes none. Writes the audit row only; the stored status is never changed. Returns whether a row was written. */
-export function recordReadTimeHold(db: Db, fact: Fact): boolean {
-  const tx = db.transaction((): boolean => {
-    if (isHeldByScreen(db, fact.id)) {
-      return false;
-    }
-    const hold = holdReasonFor(fact) ?? capturedInjectionHold(fact);
-    insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: fact.id, detail: `held at read time while contested: ${hold?.reason ?? "unknown"}` });
-    return true;
-  });
-  return tx.immediate(); // read-then-write under WAL (isHeldByScreen reads); see insertFact.
-}
-
-/** Whether a person promoted `factId` in `mem review` and nothing has held it since: the newest of its `capture_held_injection` and `review_promote` rows is the promote. What `mem export` records as `approved_by`. */
-export function isApprovedByReview(db: Db, factId: string): boolean {
-  const rows = db
-    .prepare<[string, string], { event: string }>("SELECT event FROM audit_log WHERE fact_id = ? AND event IN (?, 'review_promote') ORDER BY rowid")
-    .all(factId, INJECTION_HOLD_EVENT);
-  return rows.at(-1)?.event === "review_promote";
-}
-
-/** The injection-shaped hold on the captured project, host or model, each screened alone as an anchor with empty text, as `uncoveredFieldHold` does in injectionScreen.ts. */
-function capturedInjectionHold(fact: Fact): ReturnType<typeof injectionHoldFor> {
-  for (const anchor of [fact.captured_project, fact.captured_host, fact.captured_model]) {
-    const hold = injectionHoldFor({ text: "", kind: fact.kind, source_type: fact.source_type, anchor });
-    if (hold !== null) {
-      return hold;
-    }
-  }
-  return null;
-}
-
-/** The status a reinstatement (a narrowing release, a contradiction reinstatement) may give `factId`: `pending` instead of `active` or `pinned` while the injection screen still holds it, so no automatic path lifts a held row into circulation. Any other status passes through. */
-export function reinstatementStatus(db: Db, factId: string, status: FactStatus): FactStatus {
-  if (status !== "active" && status !== "pinned") {
-    return status;
-  }
-  if (isHeldByScreen(db, factId)) {
-    return "pending";
-  }
-  // A row the screen never saw (stored before it existed, or written raw) is screened on its text now, and a hit holds it with the audit row a held capture writes.
-  const fact = getFactById(db, factId);
-  const hold = fact === undefined ? null : (holdReasonFor(fact) ?? capturedInjectionHold(fact));
-  if (hold === null) {
-    return status;
-  }
-  insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId, detail: `held pending instead of ${status}: ${hold.reason}` });
-  return "pending";
 }
 
 /** Every stored fact whose text normalizes the same as `text` -- a single-text-lookup: "does a fact with this normalized text already exist?", asked once per candidate rather than indexing the whole store, for a caller that only ever looks up a handful of candidates against one that may hold many more facts than that. Feeds `mem scan-session`'s cross-scan idempotency guard: the Stop hook fires at the end of every assistant turn, so the same sentence is re-extracted for the rest of the session, and matching on text rather than a session marker is what keeps a *rejected* candidate rejected -- a rejected fact is still in the store as `superseded`, so re-filing it would resurrect a decision the user already made. Narrows via `idx_facts_text_hash` first, then re-checks `normalizeFactText` equality in JS on the (small) candidate set -- a `text_hash` collision must never be treated as a text match on its own, and SQL `LOWER()` folds ASCII only, so a clause built on it can miss a stored row outright when the two sides disagree on the case of a non-ASCII letter ("Émacs" stored, "émacs" queried). */
@@ -639,6 +663,22 @@ export function countFacts(db: Db, filter: FactFilter = {}): number {
   return row === undefined ? 0 : row.count;
 }
 
+/** Live-circulating active and pinned counts: a row stored active or pinned that the gate holds reads pending through liveStatusFor, so it is in neither count. */
+export function countEffectiveLive(db: Db): { active: number; pinned: number } {
+  const counts = { active: 0, pinned: 0 };
+  for (const fact of listFacts(db, { status: ["active", "pinned"] })) {
+    if (liveStatusFor(fact, fact.status) !== fact.status) {
+      continue;
+    }
+    if (fact.status === "pinned") {
+      counts.pinned += 1;
+    } else {
+      counts.active += 1;
+    }
+  }
+  return counts;
+}
+
 /** The injection hold an edit earns, or null when the patch writes no screened field and does not move the fact into active or pinned. */
 export function editHoldFor(current: Fact, patch: FactUpdate): HoldReason | null {
   const writesScreened = patch.text !== undefined || patch.subject !== undefined || patch.value !== undefined || patch.why !== undefined || patch.anchor !== undefined;
@@ -675,106 +715,116 @@ export function newEditHoldFor(current: Fact, patch: FactUpdate): HoldReason | n
   return prior?.reason === hold.reason ? null : hold;
 }
 
+/** The row `current` reads as once `requested` lands, for the eligibility gate: stored content replaces the old, and approval lapses if an approval-bearing field moves. */
+export function rowAfterUpdate(current: Fact, requested: FactUpdate): Fact {
+  const stored = storedContentOf(requested);
+  return {
+    ...current,
+    text: stored.text !== undefined ? stored.text : current.text,
+    subject: stored.subject !== undefined ? stored.subject : current.subject,
+    value: stored.value !== undefined ? stored.value : current.value,
+    ...(requested.why === undefined ? {} : { why: requested.why }),
+    ...(requested.anchor === undefined ? {} : { anchor: requested.anchor }),
+    approval: approvalLapses(current, approvalFieldsAfter(current, stored)) ? null : current.approval,
+  };
+}
+
 /** Applies a partial update to an existing fact and returns the updated row, or `undefined` if `id` does not exist. Fields not present on `patch` are left unchanged; a field explicitly set to `null` (where nullable) clears it. `kind`, `source_type`, and `captured_at` are not editable (see `FactUpdate`'s doc comment in src/types.ts for why). A `patch` with no recognized fields is a no-op read (no epoch bump, since nothing changed). */
 export function updateFact(db: Db, id: string, requested: FactUpdate): Fact | undefined {
   // Every edit path writes through here, so the injection screen runs here too (a non-user text edit is held).
-  const current = getFactById(db, id);
-  const hold = current === undefined ? null : editHoldFor(current, requested);
-  const newHold = current === undefined ? null : newEditHoldFor(current, requested);
-  // A held edit leaves an active or pinned fact pending, as a held capture is stored; the status it lands on decides, so an explicit `active` cannot skip the screen.
-  const landing = requested.status ?? current?.status;
-  const demote = hold !== null && (landing === "active" || landing === "pinned");
-  const patch: FactUpdate = demote ? { ...requested, status: "pending" } : requested;
+  const stored = storedContentOf(requested);
   const sets: string[] = [];
   const params: unknown[] = [];
-
-  if (patch.text !== undefined) {
+  if (stored.text !== undefined) {
     sets.push("text = ?");
     // Trimmed, matching capture.ts's write path (`validateCommonInput` stores `input.text.trim()`). `mem edit` validated the trimmed form but stored the raw one, so a value that only differed by surrounding whitespace became a distinct `value` to the contradiction detector -- two facts that agree, keyed as rivals, and on a captured_at/provenance tie marked `contested` and withheld from ground truth for disagreeing with themselves.
-    params.push(patch.text.trim());
+    params.push(stored.text);
     // Kept in lockstep with `text` on every write that changes it -- see factText.ts's own comment on why a stale hash is a silent-miss bug, not a cosmetic one.
     sets.push("text_hash = ?");
-    params.push(hashFactText(patch.text.trim()));
+    params.push(hashFactText(stored.text));
   }
-  if (patch.subject !== undefined) {
+  if (stored.subject !== undefined) {
     sets.push("subject = ?");
-    params.push(patch.subject === null ? null : normalizeSubject(patch.subject));
+    params.push(stored.subject);
   }
-  if (patch.value !== undefined) {
+  if (stored.value !== undefined) {
     sets.push("value = ?");
     // Trimmed for the same reason as `text` above: `value` is half the contradiction key, so untrimmed input is the field where the whitespace asymmetry actually does damage.
-    params.push(patch.value === null ? null : patch.value.trim());
+    params.push(stored.value);
   }
-  if (patch.scope !== undefined) {
+  if (requested.scope !== undefined) {
     sets.push("scope = ?");
-    params.push(patch.scope);
+    params.push(requested.scope);
   }
-  if (patch.scopeRoot !== undefined) {
+  if (requested.scopeRoot !== undefined) {
     sets.push("scope_root = ?");
-    params.push(patch.scopeRoot);
+    params.push(requested.scopeRoot);
   }
-  if (patch.scopeRepo !== undefined) {
+  if (requested.scopeRepo !== undefined) {
     sets.push("scope_repo = ?");
-    params.push(patch.scopeRepo);
+    params.push(requested.scopeRepo);
   }
-  if (patch.captureRoot !== undefined) {
+  if (requested.captureRoot !== undefined) {
     sets.push("capture_root = ?");
-    params.push(patch.captureRoot);
+    params.push(requested.captureRoot);
   }
-  if (patch.anchor !== undefined) {
+  if (requested.anchor !== undefined) {
     sets.push("anchor = ?");
-    params.push(patch.anchor);
+    params.push(requested.anchor);
   }
-  if (patch.why !== undefined) {
+  if (requested.why !== undefined) {
     sets.push("why = ?");
-    params.push(patch.why);
+    params.push(requested.why);
   }
-  if (patch.codified_by !== undefined) {
+  if (requested.codified_by !== undefined) {
     sets.push("codified_by = ?");
-    params.push(patch.codified_by);
+    params.push(requested.codified_by);
   }
-  if (patch.status !== undefined) {
-    sets.push("status = ?");
-    params.push(patch.status);
-  }
-  if (patch.confidence !== undefined) {
+  if (requested.confidence !== undefined) {
     sets.push("confidence = ?");
-    params.push(patch.confidence);
+    params.push(requested.confidence);
   }
-  if (patch.embedding !== undefined) {
+  if (requested.embedding !== undefined) {
     sets.push("embedding = ?");
-    params.push(patch.embedding === null ? null : packEmbedding(patch.embedding));
-  }
-
-  if (sets.length === 0) {
-    return getFactById(db, id);
+    params.push(requested.embedding === null ? null : packEmbedding(requested.embedding));
   }
 
   const tx = db.transaction((): void => {
+    // Read under the write lock: a hold committed before this point decides the status.
+    const before = getFactById(db, id);
+    const newHold = before === undefined ? null : newEditHoldFor(before, requested);
+    // A held edit leaves an active or pinned fact pending, so an explicit `active` cannot skip the gate.
+    const landing = requested.status ?? before?.status;
+    const landed = before !== undefined && landing !== undefined ? liveStatusFor(rowAfterUpdate(before, requested), landing) : landing;
+    const patch: FactUpdate = landed !== undefined && landed !== landing ? { ...requested, status: landed } : requested;
+    if (sets.length === 0 && patch.status === undefined) {
+      return;
+    }
     const finalSets = [...sets];
     const finalParams = [...params];
-    if (patch.status !== undefined) {
-      // A status write routed through `updateFact` must keep the same bookkeeping `setFactStatus` does, or the two write paths silently disagree about when a fact last changed state and the GC / pin-reconfirm clocks drift apart depending on which command happened to be used.
-      const current = db
-        .prepare<[string], { status: string; prior_status: string | null }>("SELECT status, prior_status FROM facts WHERE id = ?")
-        .get(id);
-      if (current !== undefined) {
-        finalSets.push("prior_status = ?");
-        finalParams.push(current.status === patch.status ? current.prior_status : current.status);
-      }
-      finalSets.push("status_changed_at = ?");
-      finalParams.push(new Date().toISOString());
-      if (HOLD_LIFTING_STATUSES.includes(patch.status)) {
-        finalSets.push("held_by = NULL");
-      }
+    if (before !== undefined && approvalLapses(before, approvalFieldsAfter(before, stored))) {
+      finalSets.push("approval = NULL");
     }
     finalSets.push("epoch = ?");
     const next = getEpoch(db) + 1;
+    // setFactStatus sets status at this epoch. Not setStatusWithAudit: transitions.ts imports this module.
+    if (patch.status !== undefined) {
+      setFactStatus(db, id, patch.status);
+      // A hold that demoted the requested status is audited as eligibility_held below, not as an edit.
+      if (before !== undefined && patch.status !== before.status && landed === landing) {
+        insertAuditLog(db, { event: "edit_status_changed", factId: id, detail: `status ${before.status} -> ${patch.status}` });
+      }
+    }
     const result = db.prepare(`UPDATE facts SET ${finalSets.join(", ")} WHERE id = ?`).run(...finalParams, next, id);
     if (result.changes > 0) {
       writeEpoch(db, next);
+      const after = getFactById(db, id);
+      const eligibility = after === undefined ? undefined : eligibilityOf(after);
       if (newHold !== null) {
-        insertAuditLog(db, { event: INJECTION_HOLD_EVENT, factId: id, detail: `held on edit: ${newHold.reason}` });
+        insertAuditLog(db, { event: ELIGIBILITY_HELD_EVENT, factId: id, detail: `held on edit: ${newHold.reason}` });
+      } else if (before !== undefined && eligibility !== undefined && !eligibility.live && after?.status === "pending" && (landed !== landing || before.status === "active" || before.status === "pinned" || before.status === "contested")) {
+        // Provenance-only or demoted holds land pending here, unseen by newEditHoldFor: write the row here.
+        insertAuditLog(db, { event: ELIGIBILITY_HELD_EVENT, factId: id, detail: holdAuditDetail("pending", landing ?? before.status, eligibility.holds) });
       }
       if (patch.text !== undefined) {
         // Terms describe `facts.text`, so an edit that rewrites the text has to re-extract them in the same transaction. Skipping this leaves `mem recall --entity` matching a fact on an identifier its text no longer mentions -- a stale claim rather than a missing one, and nothing downstream could tell it apart from a correct hit. Trimmed to match what was actually stored above, not the raw patch.
@@ -791,9 +841,34 @@ export function updateFact(db: Db, id: string, requested: FactUpdate): Fact | un
   return getFactById(db, id);
 }
 
-/** Sets or clears `held_by` on its own, for the one caller that restores a hold without changing status: a JSON import checking the hold's newer fact against the store it landed in. Every other hold write goes through `setFactStatus`, which keeps the hold in step with the status. */
+/** Records `scope` as the approval waiving a fact's holds on its approval-bearing fields (src/eligibility.ts), the only writer of `facts.approval`. Stamps the write epoch the way `setFactStatus` does and leaves status alone. Returns the fresh row, or `undefined` if `id` does not exist. */
+export function approveFact(db: Db, id: string, scope: "review" | "import"): Fact | undefined {
+  const tx = db.transaction((): void => {
+    const next = getEpoch(db) + 1;
+    const result = db.prepare("UPDATE facts SET approval = ?, epoch = ? WHERE id = ?").run(scope, next, id);
+    if (result.changes > 0) {
+      writeEpoch(db, next);
+    }
+  });
+  tx.immediate(); // read-then-write under WAL; see insertFact.
+  return getFactById(db, id);
+}
+
+/** Clears every approval and returns how many rows held one; restore's rescreen is its only caller. */
+export function clearApprovals(db: Db): number {
+  return db.prepare("UPDATE facts SET approval = NULL WHERE approval IS NOT NULL").run().changes;
+}
+
+/** Sets or clears `held_by` on its own, for the one caller that restores a hold without changing status: a JSON import checking the hold's newer fact against the store it landed in. Every other hold write goes through `setFactStatus`, which keeps the hold in step with the status. Bumps the write epoch, as every fact-table write does. */
 export function setFactHeldBy(db: Db, id: string, heldBy: string | null): void {
-  db.prepare("UPDATE facts SET held_by = ? WHERE id = ?").run(heldBy, id);
+  const tx = db.transaction((): void => {
+    const next = getEpoch(db) + 1;
+    const result = db.prepare("UPDATE facts SET held_by = ?, epoch = ? WHERE id = ?").run(heldBy, next, id);
+    if (result.changes > 0) {
+      writeEpoch(db, next);
+    }
+  });
+  tx.immediate(); // read-then-write under WAL; see insertFact.
 }
 
 /** Sets `status_changed_at` on its own, for `mem edit --undo`: an undo of a status-changing edit puts back the timestamp that edit recorded, after `updateFact` has stamped now. */
@@ -1006,13 +1081,26 @@ export function getUsefulnessCounts(db: Db): Map<string, { surfaced: number; use
 /** How widely a statement holds: the distinct non-null `captured_project` and `captured_host` values across every preference row sharing its `text_hash`, so a fact and the duplicates or merged copies of it count together. `COUNT(DISTINCT col)` skips NULL, so a row with no capture context contributes nothing. Only rows still in force count (active or pinned): a superseded copy (forgotten, rejected or merged away), a pending or a contested one does not. One grouped query, keyed by `text_hash`, for the same budget reason as {@link getUsefulnessCounts}. A key with both counts 0 is left out: nothing is known, and the display says nothing. */
 export function getHeldInCounts(db: Db): Map<string, { projects: number; hosts: number }> {
   const rows = db
-    .prepare<[], { text_hash: string; projects: number; hosts: number }>(
-      "SELECT text_hash, COUNT(DISTINCT captured_project) AS projects, COUNT(DISTINCT captured_host) AS hosts FROM facts " +
-        "WHERE kind = 'preference' AND text_hash IS NOT NULL AND status IN ('active', 'pinned') " +
-        "GROUP BY text_hash HAVING projects > 0 OR hosts > 0"
-    )
+    .prepare<[], FactRow>("SELECT * FROM facts WHERE kind = 'preference' AND text_hash IS NOT NULL AND status IN ('active', 'pinned')")
     .all();
-  return new Map(rows.map((row) => [row.text_hash, { projects: row.projects, hosts: row.hosts }]));
+  const holders = new Map<string, { projects: Set<string>; hosts: Set<string> }>();
+  for (const row of rows) {
+    const fact = rowToFact(row);
+    // A held row reads pending through liveStatusFor, so it is no project or host the preference is live in.
+    if (row.text_hash === null || liveStatusFor(fact, fact.status) !== fact.status) {
+      continue;
+    }
+    const entry = holders.get(row.text_hash) ?? { projects: new Set<string>(), hosts: new Set<string>() };
+    if (typeof fact.captured_project === "string") {
+      entry.projects.add(fact.captured_project);
+    }
+    if (typeof fact.captured_host === "string") {
+      entry.hosts.add(fact.captured_host);
+    }
+    holders.set(row.text_hash, entry);
+  }
+  const counts = [...holders].map(([hash, entry]): [string, { projects: number; hosts: number }] => [hash, { projects: entry.projects.size, hosts: entry.hosts.size }]);
+  return new Map(counts.filter(([, held]) => held.projects > 0 || held.hosts > 0));
 }
 
 /** One extracted facet row: the verbatim term, its lookup key, and which facet it belongs to. */
@@ -1162,7 +1250,7 @@ export function listStaleUnsurfacedFacts(db: Db, beforeIso: string): Fact[] {
        ORDER BY f.captured_at ASC, f.id ASC`
     )
     .all(beforeIso, beforeIso, beforeIso);
-  return rows.map(rowToFact);
+  return rows.map(rowToFact).filter((fact) => liveStatusFor(fact, fact.status) === "active");
 }
 
 /** GC primitive: deletes `anchor_cache` rows verified before `beforeIso` or after `afterIso` (ISO 8601; the latter reaches rows stamped in the future, which an age cutoff never does). Safe to prune: a cached verdict is reused only when its witness still matches, never by age, so a deleted row costs one recompute. Returns the number of rows deleted. */
@@ -1214,12 +1302,21 @@ export function countEmbeddedFacts(db: Db, options: { readonly excludeSuperseded
 
 /** How many of the decisions and corrections a session can receive (active or pinned) carry a `why`, out of how many there are. Those two kinds are the ones a later session relitigates when the reason is missing; `mem doctor` reports the ratio. */
 export function countRationaleCoverage(db: Db): { readonly withWhy: number; readonly total: number } {
-  const row = db
-    .prepare<[], { withWhy: number | null; total: number }>(
-      "SELECT SUM(why IS NOT NULL) AS withWhy, COUNT(*) AS total FROM facts WHERE status IN ('active','pinned') AND kind IN ('decision','correction')"
-    )
-    .get();
-  return { withWhy: row?.withWhy ?? 0, total: row?.total ?? 0 };
+  const rows = db.prepare<[], FactRow>("SELECT * FROM facts WHERE status IN ('active','pinned') AND kind IN ('decision','correction')").all();
+  let withWhy = 0;
+  let total = 0;
+  for (const row of rows) {
+    const fact = rowToFact(row);
+    // A held row is not live, so `mem doctor` does not count it as a decision the store carries.
+    if (liveStatusFor(fact, fact.status) !== fact.status) {
+      continue;
+    }
+    total += 1;
+    if (fact.why !== null) {
+      withWhy += 1;
+    }
+  }
+  return { withWhy, total };
 }
 
 /** Counts facts that have been through facet extraction, for `mem doctor`'s coverage line. `terms_checked_at IS NOT NULL`, not "carries a `fact_terms` row": a fact whose text is entirely stopwords is checked and legitimately has no row, and counting only rows would report it as an unclosable shortfall (see `listFactsNeedingTerms`). */

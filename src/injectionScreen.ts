@@ -95,16 +95,20 @@ function formatReadings(field: string): readonly string[] {
 /** In a source_ref, a "System Prompt" path folder is a name, not an instruction: only that phrase is dropped, and only across plain spaces or tabs so no hidden or odd space character is erased. */
 const POINTER_FOLDER_PHRASE = /(?<![^\\/])system[ \t]+prompt(?=[\\/])/giu;
 
+/** The distinct injection shape names one field matches, in list order, under every screen reading. */
+export function shapesIn(field: string): readonly string[] {
+  const readings = [field, readable(field), ...formatReadings(field)];
+  const matched = INJECTION_SHAPES.filter((shape) => readings.some((reading) => shape.pattern.test(reading))).map((shape) => shape.name);
+  return [...new Set(matched)];
+}
+
 /** Screens a fact regardless of its source; {@link holdReasonFor} decides who is screened. */
 export function screenForInjection(fact: ScreenableText): InjectionVerdict {
   const fields = [fact.text, fact.subject, fact.value, fact.why, fact.anchor, pointerForScreen(fact.source_ref)].filter((field): field is string => typeof field === "string" && field.length > 0);
   const found = new Set<string>();
   for (const field of fields) {
-    const readings = [field, readable(field), ...formatReadings(field)];
-    for (const shape of INJECTION_SHAPES) {
-      if (readings.some((reading) => shape.pattern.test(reading))) {
-        found.add(shape.name);
-      }
+    for (const name of shapesIn(field)) {
+      found.add(name);
     }
   }
   const body = readable(fact.text);
@@ -142,34 +146,4 @@ export function holdReasonFor(fact: ScreenableText): HoldReason | null {
     return { reason: `preference from a ${fact.source_type} source needs a user source`, injectionShaped: false };
   }
   return verdict.imperative ? { reason: `imperative ${fact.kind} from a ${fact.source_type} source needs a user source`, injectionShaped: false } : null;
-}
-
-/** The hold an automated path gives a live non-user fact whose text is `fact`: the injection-shaped verdict only, or `null`. The imperative rule stays an insert-time hold (`holdReasonFor`). A user-source fact is never held. Shared by the read-time lapsed-hold release, the reinstatements and the restatement path, so each lifts or rewrites a row by the same test. */
-export function injectionHoldFor(fact: ScreenableText): HoldReason | null {
-  const hold = holdReasonFor(fact);
-  return hold?.injectionShaped === true ? hold : null;
-}
-
-/** The provenance fields an approved import carries that its trust tag does not cover (ruling 113). */
-export interface UncoveredFields {
-  readonly source_ref?: string | null;
-  readonly captured_project?: string | null;
-  readonly captured_host?: string | null;
-  readonly captured_model?: string | null;
-}
-
-/** The hold an approved import earns on the fields its trust tag does not cover (`why`, `anchor` and the provenance fields; the tag covers text, subject and value). Each provenance field is screened alone as an anchor, with an empty text, so a shape cannot match across two fields. */
-export function uncoveredFieldHold(fact: ScreenableText & UncoveredFields): HoldReason | null {
-  const base = { text: "", kind: fact.kind, source_type: fact.source_type };
-  const candidates: readonly ScreenableText[] = [
-    { ...base, why: fact.why, anchor: fact.anchor },
-    ...[pointerForScreen(fact.source_ref), fact.captured_project, fact.captured_host, fact.captured_model].map((anchor) => ({ ...base, anchor })),
-  ];
-  for (const candidate of candidates) {
-    const hold = injectionHoldFor(candidate);
-    if (hold !== null) {
-      return hold;
-    }
-  }
-  return null;
 }

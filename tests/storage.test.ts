@@ -12,6 +12,8 @@ import {
   normalizeSubject,
   factsByTextHash,
   insertFact,
+  approveFact,
+  reaffirmFact,
   getFactById,
   listFacts,
   countFacts,
@@ -25,6 +27,7 @@ import {
   deleteSourcesOlderThan,
   upsertFactLink,
   listFactLinks,
+  findReaffirmableFact,
   getEpoch,
   getUsefulnessCounts,
   insertRecallLog,
@@ -915,6 +918,27 @@ describe("prefetchAnchorCache / createBufferedAnchorCacheStore / persistAnchorVe
   });
 });
 
+describe("updateFact reads the row under the write lock", () => {
+  it("lands a status pending when another connection holds the fact before this write takes the lock", () => {
+    const id = insertFact(db, baseFact()).id;
+    const other = openDb(join(root, "mem.db"), { autoSnapshot: false });
+    const beginImmediate = db.transaction.bind(db);
+    // Another mem process: its hold commits after a pre-lock read would run, before BEGIN IMMEDIATE.
+    const race = vi.spyOn(db, "transaction").mockImplementationOnce((fn) => {
+      other.prepare("UPDATE facts SET source_type = 'derived' WHERE id = ?").run(id);
+      return beginImmediate(fn);
+    });
+    try {
+      updateFact(db, id, { status: "active" });
+      expect(race).toHaveBeenCalled();
+      expect(getFactById(db, id)?.status).toBe("pending");
+    } finally {
+      race.mockRestore();
+      other.close();
+    }
+  });
+});
+
 describe("audit order (insertAuditLog stamps wall time; every audit walk orders by rowid)", () => {
   let auditDb: Database.Database;
   const TIED_AT = "2030-01-01T00:00:00.000Z";
@@ -996,5 +1020,91 @@ describe("audit order (insertAuditLog stamps wall time; every audit walk orders 
     rawAudit("superseded", "f1", `${SUPERSEDED_BY_FACT_PREFIX}bbbbbbbb-0000-0000-0000-000000000002`, TIED_AT);
     const result = walk();
     expect(result?.includes("bbbbbbbb")).toBe(true);
+  });
+});
+
+describe("facts.approval: approveFact and the content clears (R1, R2)", () => {
+  it("approveFact records the scope, bumps the epoch and returns the fresh row", () => {
+    const fact = insertFact(db, baseFact());
+    const before = getEpoch(db);
+    const approved = approveFact(db, fact.id, "review");
+    expect(approved?.approval).toBe("review");
+    expect(approved?.epoch).toBe(before + 1);
+    expect(getEpoch(db)).toBe(before + 1);
+  });
+
+  it("approveFact on a missing id returns undefined and leaves the epoch alone", () => {
+    const before = getEpoch(db);
+    expect(approveFact(db, "does-not-exist", "import")).toBeUndefined();
+    expect(getEpoch(db)).toBe(before);
+  });
+
+  it("insertFact leaves approval NULL, whatever the source", () => {
+    expect(insertFact(db, baseFact({ source_type: "derived" })).approval).toBeNull();
+  });
+
+  it("the CHECK constraint rejects an approval scope other than review or import", () => {
+    const fact = insertFact(db, baseFact());
+    expect(() => db.prepare("UPDATE facts SET approval = ? WHERE id = ?").run("admin", fact.id)).toThrow(/CHECK constraint failed/);
+  });
+
+  it("a text edit clears approval in the same write", () => {
+    const fact = insertFact(db, baseFact());
+    approveFact(db, fact.id, "review");
+    expect(updateFact(db, fact.id, { text: "uses yarn now" })?.approval).toBeNull();
+  });
+
+  it("re-saving the same text keeps approval, because nothing changed", () => {
+    const fact = insertFact(db, baseFact());
+    approveFact(db, fact.id, "review");
+    expect(updateFact(db, fact.id, { text: "uses pnpm not npm" })?.approval).toBe("review");
+  });
+
+  it("a why or anchor edit keeps approval, since neither is approval-bearing", () => {
+    const fact = insertFact(db, baseFact());
+    approveFact(db, fact.id, "import");
+    expect(updateFact(db, fact.id, { why: "the lockfile is the source of truth" })?.approval).toBe("import");
+    expect(updateFact(db, fact.id, { anchor: "file-exists pnpm-lock.yaml" })?.approval).toBe("import");
+  });
+
+  it("a subject or value change clears approval", () => {
+    const fact = insertFact(db, baseFact({ subject: "package manager", value: "pnpm" }));
+    approveFact(db, fact.id, "review");
+    expect(updateFact(db, fact.id, { subject: "tooling" })?.approval).toBeNull();
+    approveFact(db, fact.id, "review");
+    expect(updateFact(db, fact.id, { value: "yarn" })?.approval).toBeNull();
+  });
+
+  it("editing text then restoring the old text leaves approval NULL, so undo cannot revive it (R1)", () => {
+    const fact = insertFact(db, baseFact());
+    approveFact(db, fact.id, "review");
+    updateFact(db, fact.id, { text: "uses yarn now" });
+    expect(updateFact(db, fact.id, { text: "uses pnpm not npm" })?.approval).toBeNull();
+  });
+
+  it("reaffirming a derived fact as user clears approval, since source_type is approval-bearing", () => {
+    const fact = insertFact(db, baseFact({ source_type: "derived" }));
+    approveFact(db, fact.id, "review");
+    expect(reaffirmFact(db, fact.id, new Date(), { sourceType: "user" })?.approval).toBeNull();
+  });
+
+  it("reaffirming with the same source_type keeps approval", () => {
+    const fact = insertFact(db, baseFact({ source_type: "derived" }));
+    approveFact(db, fact.id, "review");
+    expect(reaffirmFact(db, fact.id, new Date(), { why: "restated" })?.approval).toBe("review");
+  });
+});
+
+describe("findReaffirmableFact restatement identity", () => {
+  it("returns a held matching row as the restatement-dedupe target, so no duplicate is inserted", () => {
+    const held = insertFact(db, baseFact({ subject: "package manager", value: "pnpm" }));
+    expect(held.status).toBe("active");
+    db.prepare("UPDATE facts SET source_type = ? WHERE id = ?").run("derived", held.id);
+    expect(findReaffirmableFact(db, baseFact({ subject: "package manager", value: "pnpm" }))?.id).toBe(held.id);
+  });
+
+  it("still reaffirms an unheld active row with the same subject and value", () => {
+    const free = insertFact(db, baseFact({ subject: "package manager", value: "pnpm" }));
+    expect(findReaffirmableFact(db, baseFact({ subject: "package manager", value: "pnpm" }))?.id).toBe(free.id);
   });
 });

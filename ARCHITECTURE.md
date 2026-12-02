@@ -95,6 +95,63 @@ with every column already present and `user_version` still at 0. Replaying the b
 has to be a silent no-op, so a fresh database and a years-old one converge on the same shape the
 first time a newer build opens either.
 
+## Fact eligibility
+
+A fact circulates only when the eligibility gate allows it. `eligibilityOf` (`src/eligibility.ts::eligibilityOf`)
+returns `{ live: true }`, or every hold the fact earns after approval waivers. `liveStatusFor` applies that to a
+requested status: `active` or `pinned` reads `pending` when the fact is held, and other statuses pass through.
+`isLiveFact` reports whether a stored fact circulates, meaning its stored status, judged through the gate, is
+`active` or `pinned`.
+
+Hold kinds are `injection` and `derived`. `eligibilityOf` keeps every
+hold a fact earns, not only the first. The `injection` hold screens a field when `source_type` is not `user` or the
+field is a provenance field (`source_ref`, `captured_project`, `captured_host`, `captured_model`). The `derived` hold
+applies when `source_type` is not `user` and the kind is `preference` or the text is an imperative. Its reason text
+says which one applies.
+
+Approval waives a hold only when every field it names is approval-bearing: `text`, `subject`, `value`, `kind`, or
+`source_type` (`APPROVAL_BEARING_FIELDS`). A hold that names a provenance field, `why`, or `anchor` is never waived.
+The `derived` hold names only approval-bearing fields, so approval waives it. `approveFact`
+(`src/storage.ts::approveFact`) sets `facts.approval` to `review` or `import` on a stored row, and `insertFact`
+stores `NULL`. The migration `approvalUp` (`src/migrations.ts::approvalUp`) adds the column with no backfill.
+
+Approval is cleared by `updateFact` (`src/storage.ts::updateFact`) when an approval-bearing field changes, by
+`reaffirmFact` (`src/storage.ts::reaffirmFact`) when `source_type` changes, and by `clearApprovals`
+(`src/storage.ts::clearApprovals`), whose only caller is `rescreenRestored` (`src/restore.ts::rescreenRestored`).
+
+Status writes go through `setStatusWithAudit` (`src/transitions.ts::setStatusWithAudit`): one `BEGIN IMMEDIATE`
+transaction that applies `liveStatusFor` and writes the landed status. When the gate changes the status, the audit
+log records `eligibility_held`. It is also written when a held circulating row leaves circulation. The caller's event
+is written when the landed status equals the requested status.
+
+Contradiction resolution runs through `reconcileContradictions(db, cause)`
+(`src/transitions.ts::reconcileContradictions`), which applies each detection update through `setStatusWithAudit`
+in one `BEGIN IMMEDIATE` transaction. `cause` is one of `gc`, `forget`, `restore`, `review`, or `undo`, and goes
+into the audit detail. It is the only path that turns `detectContradictions` output into writes.
+
+`detectContradictions` (`src/contradiction.ts::detectContradictions`) removes held rows from the keyed buckets
+before ranking, so they neither win nor lose. A held `active`, `pinned`, or `contested` row gets a `pending`
+update (`heldUpdateFor`).
+
+An unapproved derived fact never displaces a user-sourced or approved fact. In a keyed bucket (same subject and
+scope, different value), `disputedChallengerUpdates` (`src/contradiction.ts::disputedChallengerUpdates`) sets such
+a fact to `pending` when it disagrees with an incumbent that is not itself unapproved derived. The hold reason names
+the subject. Detection then removes that fact before ranking, so the incumbent is never superseded or contested by
+it. This takes effect when contradiction resolution runs, for example `mem epoch --gc`.
+
+Stored status can lag the effective status. A stored `active` or `pinned` row that the gate holds keeps its stored
+value until contradiction resolution settles it (for example `mem epoch --gc`). Recall reads each fact through
+`effectiveFacts` (`src/retrieval.ts::effectiveFacts`).
+
+`holdReleased` (`src/contradiction.ts::holdReleased`) releases a hold unless its holder exists, is live, is `active` or
+`pinned`, and `usable` is true.
+
+`tests/guards/set-fact-status-chokepoint.test.ts` lists its allowed status-write sites in `ALLOWED_SITES`. The list
+names `setFactStatus` (`src/storage.ts::setFactStatus`), which `setStatusWithAudit` calls, and `updateFact`.
+
+Forgetting a winner does not revive the fact it superseded: detection reads only `active`, `pinned`, and `contested`
+rows (`src/contradiction.ts::DETECTION_ELIGIBLE_STATUSES`). `mem forget --by` refuses a held replacement.
+
 ## Integration seam
 
 `src/integration-seam.ts` publishes TGMEM/2, a line-oriented wire format with a versioned header, one
@@ -171,12 +228,13 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/doctor.ts` | Entry | `mem doctor`: the read-only environment and store health check | DOCTOR_CHECKS, DoctorCheck, FindingStatus, Finding, LAST_SURFACED_WARN_AFTER_MS |
 | `src/doctorWiring.ts` | Entry | `mem doctor`'s wiring checks, kept out of doctor.ts: whether each supported tool's mem block is present and current (`wi | wiringHomeFromEnv, PROBE_TIMEOUT_ENV, probeTimeoutFromEnv, ProbeBudget, createProbeBudget |
 | `src/hookCommand.ts` | Entry | `mem hook <event>`: the one entry point installed hook commands call | MEM_HOOK_IMPLIED_ARGS, isMemHookSlug, deriveHookRoot, buildHookArgv, HookCommandOptions |
+| `src/hookGuard.ts` | Entry | Tells a `mem` started under a host CLI to skip hook-driven work, so the child never recurses | SKIP_HOOKS_ENV, hooksSkipped |
 | `src/index.ts` | Entry | Library entry point | — |
 | `src/main.ts` | Entry | Package executable | — |
 | `src/reflect.ts` | Entry | `mem reflect`: the end-of-session worklist that turns pending suggestions into decisions, update-before-create | registerReflectCommand |
 | `src/timeline.ts` | Entry | `mem log`: the store-wide audit timeline, newest first | formatAuditLine, resolveLoggedFactId, registerLogCommand |
 | `src/anchors.ts` | Retrieval | Anchor evaluation (design plan P3, Section 3, review S1/S4) | AnchorVerdict, AnchorCacheStore, clearAnchorCaches, _clearAnchorMemoForTests, isGenuineAbsence |
-| `src/contradiction.ts` | Retrieval | Deterministic subject+value contradiction detection (design plan P4, Section 6, review S5/S8) | reinstatedStatus, isNarrowingHold, holderCounts, releaseLapsedHoldsIn, ContradictionGroup |
+| `src/contradiction.ts` | Retrieval | Deterministic subject+value contradiction detection (design plan P4, Section 6, review S5/S8) | isUnapprovedDerived, reinstatedStatus, isNarrowingHold, holdReleased, releaseLapsedHoldsIn |
 | `src/embeddings.ts` | Retrieval | A concrete `EmbeddingBackend` (retrieval.ts) speaking the OpenAI `/v1/embeddings` wire shape, plus the config plumbing t | EMBED_URL_ENV, EMBED_MODEL_ENV, EMBED_API_KEY_ENV, DEFAULT_EMBED_REQUEST_TIMEOUT_MS, EmbeddingConfig |
 | `src/facets.ts` | Retrieval | Structured facet extraction: the tokens BM25's tokenizer destroys, preserved verbatim | FactFacets, MAX_ENTITIES_PER_FACT, MAX_TOPICS_PER_FACT, normalizeTermKey, extractFacets |
 | `src/factgraph.ts` | Retrieval | The co-occurrence fact graph and score propagation over it (design plan Section 3 extension, "Retrieval" layer) | FactGraphOptions, PropagateOptions, neighbours, propagate, getGraphScoresForQuery |
@@ -186,24 +244,27 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/capture.ts` | Capture | The two-mode capture pipeline (design plan Section 3, principles P1/P7, review findings S7/S9) | MAX_SOURCE_EXCERPT_LENGTH, CaptureValidationError, InvalidAnchorError, SecretMatchSummary, SecretDetectedError |
 | `src/consolidate.ts` | Capture | Near-duplicate clustering and stale-fact detection -- the two halves of `mem consolidate` | DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_STALE_AGE_DAYS, DuplicateMember, DuplicateCluster, jaccard |
 | `src/dream.ts` | Capture | Cross-fact inference ("dreaming"): propose facts that follow from several stored facts but that nobody stated outright | DREAM_URL_ENV, DREAM_MODEL_ENV, DREAM_API_KEY_ENV, MAX_DREAM_FACTS, DreamConfig |
-| `src/exportImport.ts` | Capture | `mem import --from-json <path>` -- the full-fidelity counterpart to `mem import --from-md` (src/import.ts) | JSON_EXPORT_SCHEMA_VERSION, MAX_IMPORT_FILE_SIZE_BYTES, JsonImportError, planImportFromJson, ImportFromJsonOptions |
+| `src/dreamBackend.ts` | Capture | Host-CLI backends for `mem dream`: headless claude or copilot runs that read their prompt from stdin | DreamRequest, DreamBackend, HostCliSpec, claudeSpec, copilotSpec |
+| `src/exportImport.ts` | Capture | `mem import --from-json <path>` -- the full-fidelity counterpart to `mem import --from-md` (src/import.ts) | JSON_EXPORT_SCHEMA_VERSION, MAX_IMPORT_FILE_SIZE_BYTES, JsonImportError, planImportFromJson, ImportTrust |
 | `src/exportTrust.ts` | Capture | Trust tags for `mem export` rows: what lets `mem import --from-json` keep a row's trust fields without taking a file's w | EXPORT_TRUST_KEY_FILE, TrustedRow, readExistingExportTrustKey, loadExportTrustKey, tagRow |
 | `src/import.ts` | Capture | `mem import --from-md <path>` -- the mem-side half of the "advisory CLAUDE.md->mem migration probe" (the other half, `to | MarkdownImportError, MarkdownBullet, extractMarkdownBullets, ImportFromMarkdownOptions, ImportCandidate |
-| `src/reviewActions.ts` | Capture | The status transitions a human drives through `mem review` (promote, reject, undo a rejection), and the two primitives e | setStatusWithAudit, REVIEW_RESOLVABLE_STATUSES, releaseStaleNarrowingHolds, reconcileContradictions, PromotionOutcome |
+| `src/reviewActions.ts` | Capture | The status transitions a human drives through `mem review` (promote, reject, undo a rejection), and the two primitives e | REVIEW_RESOLVABLE_STATUSES, releaseStaleNarrowingHolds, PromotionOutcome, PromotionKey, promotePending |
 | `src/sessionCapture.ts` | Capture | Files a session transcript's durable-statement candidates as pending suggestions -- the store side of `mem scan-session` | transcriptSourceRefPrefix, FileTranscriptOptions, fileTranscriptSuggestions |
 | `src/sessionScan.ts` | Capture | Deterministic extraction of durable-preference candidates from a session transcript | MAX_SCANNED_TURNS, MAX_CANDIDATE_LENGTH, Candidate, userTurnText, extractCandidates |
 | `src/storedValues.ts` | Capture | Checks and display rules for the free-text values a fact row stores beside its text (`held_by`, `codified_by`, `captured | MAX_CODIFIED_BY_LENGTH, MAX_CAPTURED_PROJECT_LENGTH, MAX_CAPTURED_MODEL_LENGTH, MAX_HELD_BY_LENGTH, Checked |
 | `src/backup.ts` | Storage | Snapshots of the mem store, kept outside the mem home so they outlive it (`resolveBackupDir` in src/db.ts: `~/.mem-backu | SnapshotReason, Snapshot, AUTO_SNAPSHOT_INTERVAL_MS, AUTO_SNAPSHOTS_KEPT, AUTO_SNAPSHOT_CLAIM |
 | `src/db.ts` | Storage | SQLite connection and schema for the `facts` table (design plan Section 3), plus two small infra tables every write path | resolveMemHome, resolveDbPath, BACKUP_DIR_ENV, resolveBackupDir, OpenDbOptions |
+| `src/eligibility.ts` | Storage | Whether a fact may circulate and every hold it earns; pure, and holds are collected, never first-wins | ELIGIBILITY_HELD_EVENT, EligibilityFields, HoldField, Hold, Eligibility |
 | `src/epoch.ts` | Storage | The write epoch's read and write primitives (design plan Section 4: "every write bumps it") | getEpoch, writeEpoch |
 | `src/hookOutcomes.ts` | Storage | Best-effort JSONL log of how each hook run ended (ok, out of time, store unreadable, internal error), kept beside the store and summarized by `mem doctor` | HOOK_OUTCOME_HOOKS, HOOK_OUTCOME_KINDS, HookOutcomeHook, HookOutcomeKind, HookOutcomeRecord |
 | `src/migrations.ts` | Storage | Ordered schema migrations for the mem database, keyed on SQLite's own `PRAGMA user_version` | MigrationStep, MigrationResult, hasColumn, addColumn, MIGRATIONS |
 | `src/promptBlockState.ts` | Storage | The UserPromptSubmit memory-block marker: one empty file per session beside the store, present while the block already w | promptBlockMarkerPath, promptBlockSent, markPromptBlockSent, resetPromptBlock |
 | `src/restore.ts` | Storage | `mem restore`'s engine: replaces the live store's contents with a snapshot's, without ever handing the live file to anyt | UnusableSnapshotError, RestoreOptions, RestoreResult, restoreStore |
-| `src/storage.ts` | Storage | Storage layer: schema and typed CRUD for the `sources` table plus a write epoch, and typed CRUD for the `facts` table (d | ensureStorageSchema, openStorage, createAnchorCacheStore, clearAnchorCacheStore, BufferedAnchorVerdict |
+| `src/storage.ts` | Storage | Storage layer: schema and typed CRUD for the `sources` table plus a write epoch, and typed CRUD for the `facts` table (d | Db, ensureStorageSchema, openStorage, createAnchorCacheStore, clearAnchorCacheStore |
+| `src/transitions.ts` | Storage | Gated status changes with their audit rows | TransitionEvent, ReconcileCause, TransitionOptions, setStatusWithAudit, reconcileContradictions |
 | `src/hook-envelope.ts` | Integration | Parsing for the JSON envelope a coding tool's hook hands `mem recall --hook-stdin` on stdin | HOOK_PROMPT_KEYS, HOOK_SESSION_KEY, HOOK_TRANSCRIPT_KEY, HOOK_STOP_ACTIVE_KEY, HookEnvelope |
 | `src/integration-seam.ts` | Integration | The token-goat integration seam (design plan Section 4) | TGMEM_PROTOCOL_VERSION, TGMEM_HEADER, FOLLOW_UP_SHOW_DETAIL, FOLLOW_UP_REVIEW, TGMEM_FOOTER_LINE |
-| `src/probeSpawn.ts` | Integration | Synchronous launch of one probe of the `mem` binary that never leaves a live process behind when the probe budget expire | ProbeSpawnResult, PROBE_HELPER_BUDGET_ARG_INDEX, isSafeProbeToken, PROBE_REFUSED_ERROR_CODE, ProbeSpawnOptions |
+| `src/probeSpawn.ts` | Integration | Synchronous launch of one probe of the `mem` binary that never leaves a live process behind when the probe budget expire | ProbeSpawnResult, PROBE_HELPER_BUDGET_ARG_INDEX, isSafeProbeToken, CMD_UNSAFE_CHARS, PROBE_REFUSED_ERROR_CODE |
 | `src/wiring.ts` | Integration | Automates what docs/integrations/*.md currently ask a human to hand-copy: `install()` writes exactly the config snippets | WiringOpts, WiringFileAction, WiringChange, WiringResult, WiringPlanEntry |
 | `src/budgetClock.ts` | Support | The clock every retrieval deadline reads: the anchor time budget, the embedding timer budget and the hint seam's soft bu | budgetNow |
 | `src/budgetTimer.ts` | Support | The timers that enforce a retrieval deadline on the budget clock: the race around an embedding backend and the abort sig | BudgetTimerOptions, BudgetTimeout, armBudgetTimer, startBudgetTimeout |
@@ -211,7 +272,7 @@ discovers every module in `src/` via `git ls-files`, classifies it into a layer 
 | `src/factText.ts` | Support | The normalized-text key `storage.ts` and `migrations.ts` both need for fact deduplication | normalizeFactText, hashFactText |
 | `src/fileUtils.ts` | Support | Shared filesystem error handling for imports | MEM_HOME_MODE, MEM_DB_MODE, restrictPermissions, formatBytes, readFileWithErrorMapping |
 | `src/hiddenCodePoints.ts` | Support | The hidden-code-point set, in a leaf module that imports nothing, so no import cycle runs through it | HIDDEN_CODE_POINT_RANGES, ZERO_WIDTH_SPACE, SOFT_HYPHEN_CODE_POINT, BYTE_ORDER_MARK, HIDDEN_CODE_POINTS |
-| `src/injectionScreen.ts` | Support | Prompt-injection screen for facts that did not come from the user | InjectionShape, INJECTION_SHAPES, ScreenableText, InjectionVerdict, screenForInjection |
+| `src/injectionScreen.ts` | Support | Prompt-injection screen for facts that did not come from the user | InjectionShape, INJECTION_SHAPES, ScreenableText, InjectionVerdict, shapesIn |
 | `src/pathUtils.ts` | Support | Case-folds a path for comparison on filesystems that ignore case | normalizePath, isInsideOrEqual |
 | `src/processAlive.ts` | Support | Whether a process with `pid` exists: signal 0 delivers nothing and fails with ESRCH for a pid no process holds, while EP | processIsAlive |
 | `src/projectIdentity.ts` | Support | Repository-relative identity for a project root, so a project-scoped fact survives the path it was captured at | PROJECT_IDENTITY_ENV, clearProjectIdentityCache, normalizeRemoteUrl, resolveProjectIdentity, normalizeProjectIdentity |

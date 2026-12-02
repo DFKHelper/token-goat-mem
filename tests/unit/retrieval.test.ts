@@ -240,7 +240,7 @@ describe("reciprocalRankFusion", () => {
 describe("retrieve", () => {
   it("marks a fact with no anchor as unverified/hint, with an unverified display", async () => {
     const facts = [makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision" })];
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(result?.freshness).toBe("unverified");
     expect(result?.trust).toBe("hint");
     expect(result?.display).toContain("(unverified, 2026-01)");
@@ -251,7 +251,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision", anchor: "file-exists present.txt" }),
     ];
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(result?.freshness).toBe("affirmed");
     expect(result?.trust).toBe("ground-truth");
     expect(result?.display).toBe("decision: chose Postgres over Mongo — mem show 1");
@@ -264,7 +264,7 @@ describe("retrieve", () => {
       makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision", anchor: "file-exists present.txt" }),
       makeFact({ id: "2", text: "uses pnpm not npm", kind: "preference", anchor: "file-absent npm-only.txt" }),
     ];
-    const outcome = await retrieve(facts, { query: "", root, anchorTimeBudgetMs: 0 });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, anchorTimeBudgetMs: 0 });
     expect(outcome.results.every((result) => result.freshness === "unverified")).toBe(true);
     expect(outcome.anchorBudgetHits).toBe(facts.length);
   });
@@ -272,7 +272,7 @@ describe("retrieve", () => {
   it("a fact with no anchor at all is unverified without counting as an anchorBudgetHits, even under a zero budget", async () => {
     // `anchor === null` short-circuits `evaluateAnchor` before the budget check ever runs, so this fact's "unverified" is the ordinary "no predicate to evaluate" outcome, not a budget artifact.
     const facts = [makeFact({ id: "1", text: "no anchor at all", kind: "fact" })];
-    const outcome = await retrieve(facts, { query: "", root, anchorTimeBudgetMs: 0 });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, anchorTimeBudgetMs: 0 });
     expect(outcome.results[0]?.freshness).toBe("unverified");
     expect(outcome.anchorBudgetHits).toBe(0);
   });
@@ -282,7 +282,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision", anchor: "file-exists present.txt" }),
     ];
-    const outcome = await retrieve(facts, { query: "postgres", root });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(outcome.anchorBudgetHits).toBe(0);
   });
 
@@ -291,7 +291,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision", anchor: "file-exists present.txt" }),
     ];
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root, includeDisplayCta: false });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, includeDisplayCta: false });
     expect(result?.display).toBe("decision: chose Postgres over Mongo");
   });
 
@@ -300,8 +300,8 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "chose Postgres over Mongo", kind: "decision", anchor: "file-exists present.txt" }),
     ];
-    const { results: [defaulted] } = await retrieve(facts, { query: "postgres", root });
-    const { results: [explicit] } = await retrieve(facts, { query: "postgres", root, hintStyle: "full" });
+    const { results: [defaulted] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
+    const { results: [explicit] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, hintStyle: "full" });
     expect(defaulted?.display).toBe("decision: chose Postgres over Mongo — mem show 1");
     expect(explicit?.display).toBe(defaulted?.display);
   });
@@ -313,7 +313,7 @@ describe("retrieve", () => {
       makeFact({ id: "2", text: "never run npm install here", kind: "correction" }),
       makeFact({ id: "3", text: "staging DB host is db.internal", kind: "fact" }),
     ];
-    const { results } = await retrieve(facts, { query: "", root, hintStyle: "terse" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, hintStyle: "terse" });
     const byId = new Map(results.map((result) => [result.fact.id, result.display]));
     expect(byId.get("1")).toBe("dec: chose Postgres over Mongo");
     expect(byId.get("2")).toContain("corr (unverified, 2026-01): never run npm install here");
@@ -325,7 +325,7 @@ describe("retrieve", () => {
     // 200 characters with no spaces, so `trimEnd` cannot move the boundary and the arithmetic in the marker is assertable exactly: 140 kept, 60 dropped.
     const long = "a".repeat(200);
     const facts = [makeFact({ id: "long-1", text: long, kind: "fact" })];
-    const { results } = await retrieve(facts, { query: "", root, hintStyle: "terse" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, hintStyle: "terse" });
     const display = results[0]?.display ?? "";
     expect(display).toContain(`${"a".repeat(140)}... (+60 chars: mem show <id>)`);
     // The id is already on the line in both surfaces that render a terse display, so the marker must not repeat it: interpolating the 36-character UUID cost more than the elision saved.
@@ -337,7 +337,7 @@ describe("retrieve", () => {
   it("non-firing: hintStyle 'full' never elides the same body, so the budget belongs to terse alone", async () => {
     const long = "a".repeat(200);
     const facts = [makeFact({ id: "long-1", text: long, kind: "fact" })];
-    const { results } = await retrieve(facts, { query: "", root, hintStyle: "full" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, hintStyle: "full" });
     const display = results[0]?.display ?? "";
     expect(display).toContain(long);
     expect(display).not.toContain("chars: mem show");
@@ -345,7 +345,7 @@ describe("retrieve", () => {
 
   it("non-firing: hintStyle 'terse' leaves a body inside the budget untouched, with no elision marker", async () => {
     const facts = [makeFact({ id: "short-1", text: "staging DB host is db.internal", kind: "fact" })];
-    const { results } = await retrieve(facts, { query: "", root, hintStyle: "terse" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, hintStyle: "terse" });
     const display = results[0]?.display ?? "";
     expect(display).toContain("staging DB host is db.internal");
     expect(display).not.toContain("chars: mem show");
@@ -355,7 +355,7 @@ describe("retrieve", () => {
     // U+1F600 is two UTF-16 code units. Padding to 139 puts the pair across index 139/140, so a bare slice(0, 140) would keep the high half alone: valid JSON once escaped, a replacement character on screen. The fact body has to be longer than the budget for elision to fire.
     const text = `${"a".repeat(139)}\u{1F600}${"b".repeat(80)}`;
     const facts = [makeFact({ id: "emoji-1", text, kind: "fact" })];
-    const { results } = await retrieve(facts, { query: "", root, hintStyle: "terse" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, hintStyle: "terse" });
     const display = results[0]?.display ?? "";
     expect(display).toContain("chars: mem show <id>");
     const lone = [...display].some((char) => {
@@ -378,7 +378,7 @@ describe("retrieve", () => {
       }),
     ];
     const now = new Date("2026-01-01T00:00:01.000Z");
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root, now, hintStyle: "terse" });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, now, hintStyle: "terse" });
     expect(result?.display).toBe("stored pref (verify): uses pnpm not npm");
   });
 
@@ -395,7 +395,7 @@ describe("retrieve", () => {
       }),
     ];
     const now = new Date("2026-01-01T00:00:01.000Z");
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root, now });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, now });
     expect(result?.freshness).toBe("affirmed");
     expect(result?.trust).toBe("ground-truth");
     expect(result?.display).toBe("stored pref (verify): uses pnpm not npm — mem show 1");
@@ -406,7 +406,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "uses pnpm not npm", kind: "preference", anchor: "file-absent npm-only.txt" }),
     ];
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root });
     expect(result?.freshness).toBe("contradicted");
     expect(result?.trust).toBe("withheld");
     expect(result?.display).toContain("(contradicted, excluded)");
@@ -423,7 +423,7 @@ describe("retrieve", () => {
         status: "pinned",
       }),
     ];
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root });
     expect(result?.display).toContain("(pinned but contradicted)");
     expect(result?.trust).toBe("withheld");
   });
@@ -432,18 +432,18 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "uses npm", kind: "preference", status: "superseded", subject: "package-manager", value: "npm" }),
     ];
-    const { results } = await retrieve(facts, { query: "npm", root });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "npm", root });
     expect(results).toHaveLength(0);
   });
 
   it("shows a pending fact as unconfirmed in interactive mode but excludes it from hint-format", async () => {
     const facts = [makeFact({ id: "1", text: "uses tabs not spaces", kind: "preference", status: "pending" })];
 
-    const { results: interactive } = await retrieve(facts, { query: "tabs", root });
+    const { results: interactive } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "tabs", root });
     expect(interactive[0]?.trust).toBe("withheld");
     expect(interactive[0]?.display).toContain("(pending, unconfirmed)");
 
-    const { results: hintFormat } = await retrieve(facts, { query: "tabs", root, hintFormat: true });
+    const { results: hintFormat } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "tabs", root, hintFormat: true });
     expect(hintFormat).toHaveLength(0);
   });
 
@@ -453,14 +453,14 @@ describe("retrieve", () => {
       makeFact({ id: "2", text: "uses pnpm", kind: "preference", subject: "package-manager", value: "pnpm", source_type: "user", captured_at: "2026-01-01T00:00:00.000Z" }),
     ];
 
-    const { results: interactive } = await retrieve(facts, { query: "package manager", root });
+    const { results: interactive } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "package manager", root });
     expect(interactive).toHaveLength(2);
     for (const result of interactive) {
       expect(result.trust).toBe("withheld");
       expect(result.display).toContain("(contested, excluded)");
     }
 
-    const { results: hintFormat } = await retrieve(facts, { query: "package manager", root, hintFormat: true });
+    const { results: hintFormat } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "package manager", root, hintFormat: true });
     expect(hintFormat).toHaveLength(0);
   });
 
@@ -469,7 +469,7 @@ describe("retrieve", () => {
       makeFact({ id: "old", text: "uses npm", kind: "preference", subject: "package-manager", value: "npm", captured_at: "2025-01-01T00:00:00.000Z" }),
       makeFact({ id: "new", text: "uses pnpm", kind: "preference", subject: "package-manager", value: "pnpm", captured_at: "2026-01-01T00:00:00.000Z" }),
     ];
-    const { results } = await retrieve(facts, { query: "package manager", root });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "package manager", root });
     const ids = results.map((r) => r.fact.id);
     expect(ids).toEqual(["new"]);
     expect(results[0]?.trust).toBe("hint");
@@ -488,7 +488,7 @@ describe("retrieve", () => {
       }),
     ];
     const farFuture = new Date("2027-01-01T00:00:00.000Z");
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root, now: farFuture });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, now: farFuture });
     expect(result?.freshness).toBe("affirmed");
     expect(result?.trust).toBe("hint");
   });
@@ -507,7 +507,7 @@ describe("retrieve", () => {
       }),
     ];
     const farFuture = new Date("2027-01-01T00:00:00.000Z");
-    const { results: [result] } = await retrieve(facts, { query: "pnpm", root, now: farFuture });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, now: farFuture });
     expect(result?.trust).toBe("ground-truth");
   });
 
@@ -524,7 +524,7 @@ describe("retrieve", () => {
       }),
     ];
     const farFuture = new Date("2027-01-01T00:00:00.000Z");
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root, now: farFuture });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, now: farFuture });
     expect(result?.trust).toBe("ground-truth");
   });
 
@@ -535,20 +535,20 @@ describe("retrieve", () => {
     ];
     const now = new Date("2026-01-15T00:00:00.000Z");
 
-    const { results: byKind } = await retrieve(facts, { query: "", root, kind: "decision", now });
+    const { results: byKind } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, kind: "decision", now });
     expect(byKind.map((r) => r.fact.id)).toEqual(["2"]);
 
-    const { results: bySubject } = await retrieve(facts, { query: "", root, subject: "package-manager", now });
+    const { results: bySubject } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, subject: "package-manager", now });
     expect(bySubject.map((r) => r.fact.id)).toEqual(["1"]);
 
     // Regression: a subject filter typed with different casing/whitespace than how storage.ts normalized and stored it (trim + lowercase) must still match -- a raw, un-normalized `!==` comparison here would silently return zero results for a perfectly valid, naturally-typed `--subject Package-Manager`.
-    const { results: bySubjectDifferentCasing } = await retrieve(facts, { query: "", root, subject: "  Package-Manager  ", now });
+    const { results: bySubjectDifferentCasing } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, subject: "  Package-Manager  ", now });
     expect(bySubjectDifferentCasing.map((r) => r.fact.id)).toEqual(["1"]);
 
-    const { results: byScope } = await retrieve(facts, { query: "", root, scope: "global", now });
+    const { results: byScope } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, scope: "global", now });
     expect(byScope.map((r) => r.fact.id)).toEqual(["2"]);
 
-    const { results: byAge } = await retrieve(facts, { query: "", root, ageDays: 30, now });
+    const { results: byAge } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, ageDays: 30, now });
     expect(byAge.map((r) => r.fact.id)).toEqual(["1"]);
   });
 
@@ -558,7 +558,7 @@ describe("retrieve", () => {
       makeFact({ id: "2", text: "fact two about pnpm", kind: "fact", captured_at: "2026-01-02T00:00:00.000Z" }),
       makeFact({ id: "3", text: "fact three about pnpm", kind: "fact", captured_at: "2026-01-03T00:00:00.000Z" }),
     ];
-    const { results } = await retrieve(facts, { query: "pnpm", root, limit: 2 });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, limit: 2 });
     expect(results).toHaveLength(2);
   });
 
@@ -571,7 +571,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "uses pnpm not npm", kind: "preference", embedding: new Float32Array([1, 0]) }),
     ];
-    const { results } = await retrieve(facts, { query: "pnpm", root, embeddingBackend: throwingBackend });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: throwingBackend });
     expect(results).toHaveLength(1);
     expect(results[0]?.fact.id).toBe("1");
   });
@@ -585,12 +585,13 @@ describe("retrieve", () => {
           throw new Error("connection refused");
         },
       };
-      const outcome = await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: backend });
+      const outcome = await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: backend });
       expect(outcome.embeddingDegraded).toBe(true);
     });
 
     it("is true when a backend loader throws", async () => {
       const outcome = await retrieve(embedded(), {
+        screenHeldIds: new Set<string>(),
         query: "pnpm",
         root,
         embeddingBackend: () => {
@@ -601,19 +602,19 @@ describe("retrieve", () => {
     });
 
     it("is false when no backend is configured, and when a loader reports none", async () => {
-      expect((await retrieve(embedded(), { query: "pnpm", root })).embeddingDegraded).toBe(false);
-      expect((await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: () => null })).embeddingDegraded).toBe(false);
+      expect((await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root })).embeddingDegraded).toBe(false);
+      expect((await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: () => null })).embeddingDegraded).toBe(false);
     });
 
     it("is true when no stored vector has the query vector's length", async () => {
       const backend: EmbeddingBackend = { embed: () => new Float32Array([1, 0, 0]) };
-      const outcome = await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: backend });
+      const outcome = await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: backend });
       expect(outcome.embeddingDegraded).toBe(true);
     });
 
     it("is false when the backend answers", async () => {
       const backend: EmbeddingBackend = { embed: () => new Float32Array([1, 0]) };
-      const outcome = await retrieve(embedded(), { query: "pnpm", root, embeddingBackend: backend });
+      const outcome = await retrieve(embedded(), { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: backend });
       expect(outcome.embeddingDegraded).toBe(false);
     });
   });
@@ -625,7 +626,7 @@ describe("retrieve", () => {
       makeFact({ id: "newer-noise", text: "beta", kind: "fact", captured_at: "2026-06-01T00:00:00.000Z", embedding: new Float32Array([0, 1]) }),
     ];
     const backend: EmbeddingBackend = { embed: () => new Float32Array([1, 0]) };
-    const { results } = await retrieve(facts, { query: "quantum", root, embeddingBackend: backend });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root, embeddingBackend: backend });
     expect(results.map((r) => r.fact.id)).toEqual(["semantic-match", "newer-noise"]);
     // And the lexical-match question is still answered honestly: nothing matched "quantum".
     expect(results.every((r) => r.matchedQuery)).toBe(false);
@@ -637,7 +638,7 @@ describe("retrieve", () => {
       makeFact({ id: "older", text: "alpha", kind: "fact", captured_at: "2026-01-01T00:00:00.000Z" }),
       makeFact({ id: "newer", text: "beta", kind: "fact", captured_at: "2026-06-01T00:00:00.000Z" }),
     ];
-    const { results } = await retrieve(facts, { query: "quantum", root });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root });
     expect(results.map((r) => r.fact.id)).toEqual(["newer", "older"]);
     expect(results.every((r) => r.score === 0)).toBe(true);
   });
@@ -645,32 +646,32 @@ describe("retrieve", () => {
   describe("RetrieveOutcome.zeroSignal", () => {
     it("is true for a non-empty query with no lexical match and no other rank list", async () => {
       const facts = [makeFact({ id: "1", text: "alpha", kind: "fact" })];
-      const outcome = await retrieve(facts, { query: "quantum", root });
+      const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root });
       expect(outcome.zeroSignal).toBe(true);
     });
 
     it("is true for an empty query too -- it describes the ranking, not the query", async () => {
       // An empty query has no terms to rank against either, so this is honestly `true` here. The seam's footer clause does not fire on an empty query anyway: it gates on the query being non-empty as a separate condition, precisely because this field alone does not distinguish "no query" from "a real query nothing matched" -- see `footerLineFor`'s `noQuerySignal`.
       const facts = [makeFact({ id: "1", text: "alpha", kind: "fact" })];
-      const outcome = await retrieve(facts, { query: "", root });
+      const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root });
       expect(outcome.zeroSignal).toBe(true);
     });
 
     it("is false when the query genuinely matches lexically", async () => {
       const facts = [makeFact({ id: "1", text: "uses pnpm not npm", kind: "preference" })];
-      const outcome = await retrieve(facts, { query: "pnpm", root });
+      const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root });
       expect(outcome.zeroSignal).toBe(false);
     });
 
     it("is false for an empty candidate pool (an empty store, or everything filtered out), not the ranking case it exists to describe", async () => {
-      const outcome = await retrieve([], { query: "quantum", root });
+      const outcome = await retrieve([], { screenHeldIds: new Set<string>(), query: "quantum", root });
       expect(outcome.zeroSignal).toBe(false);
     });
 
     it("is false when an embedding rank list ranked something, even though nothing matched lexically", async () => {
       const facts = [makeFact({ id: "1", text: "alpha", kind: "fact", embedding: new Float32Array([1, 0]) })];
       const backend: EmbeddingBackend = { embed: () => new Float32Array([1, 0]) };
-      const outcome = await retrieve(facts, { query: "quantum", root, embeddingBackend: backend });
+      const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root, embeddingBackend: backend });
       expect(outcome.zeroSignal).toBe(false);
     });
   });
@@ -684,7 +685,7 @@ describe("retrieve", () => {
     const backend: EmbeddingBackend = {
       embed: () => new Float32Array([1, 0]),
     };
-    const { results } = await retrieve(facts, { query: "pnpm", root, embeddingBackend: backend });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "pnpm", root, embeddingBackend: backend });
     const ids = results.map((r) => r.fact.id);
     expect(ids).toContain("a");
     expect(ids).toContain("b");
@@ -699,7 +700,7 @@ describe("retrieve", () => {
     const facts = [
       makeFact({ id: "1", text: "AKIAIOSFODNN7EXAMPLE is the old deploy key", kind: "fact", embedding: new Float32Array([1, 0]) }),
     ];
-    const { results } = await retrieve(facts, { query: "AKIAIOSFODNN7EXAMPLE", root, embeddingBackend: backend });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "AKIAIOSFODNN7EXAMPLE", root, embeddingBackend: backend });
     expect(embed).not.toHaveBeenCalled();
     expect(results).toHaveLength(1);
     expect(results[0]?.fact.id).toBe("1");
@@ -710,6 +711,7 @@ describe("retrieve", () => {
     const backend: EmbeddingBackend = { embed };
     const facts = [makeFact({ id: "1", text: "uses AKIAIOSFODNN7EXAMPLE", kind: "fact", embedding: new Float32Array([1, 0]) })];
     await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "AKIAIOSFODNN7EXAMPLE",
       root,
       embeddingBackend: backend,
@@ -720,7 +722,7 @@ describe("retrieve", () => {
 
   it("returns nothing when there are no candidate facts after filtering", async () => {
     const facts = [makeFact({ id: "1", text: "x", kind: "fact" })];
-    const { results } = await retrieve(facts, { query: "x", root, kind: "decision" });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "x", root, kind: "decision" });
     expect(results).toHaveLength(0);
   });
 });
@@ -752,7 +754,7 @@ describe("regression: a project-scoped fact's anchor is evaluated against its ow
     ];
 
     // Evaluated against the *querying* root the file is absent, which under P3 is a `contradicted` verdict -- actively asserting the fact is wrong, and withholding it from ground truth, purely because the query came from a different directory than the one the fact is bound to.
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(result?.freshness).toBe("affirmed");
     expect(result?.trust).toBe("ground-truth");
   });
@@ -769,7 +771,7 @@ describe("regression: a project-scoped fact's anchor is evaluated against its ow
       }),
     ];
 
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(result?.freshness).toBe("contradicted");
   });
 
@@ -788,7 +790,7 @@ describe("regression: a project-scoped fact's anchor is evaluated against its ow
       }),
     ];
 
-    const { results: [result] } = await retrieve(facts, { query: "postgres", root });
+    const { results: [result] } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root });
     expect(result?.freshness).toBe("unverified");
   });
 
@@ -808,10 +810,10 @@ describe("regression: a project-scoped fact's anchor is evaluated against its ow
         anchor,
       });
 
-    const present = await retrieve([anchored("1", "file-exists present.txt")], { query: "pkg", root });
+    const present = await retrieve([anchored("1", "file-exists present.txt")], { screenHeldIds: new Set<string>(), query: "pkg", root });
     expect(present.results[0]?.freshness).toBe("affirmed");
 
-    const absent = await retrieve([anchored("2", "file-absent present.txt")], { query: "pkg", root });
+    const absent = await retrieve([anchored("2", "file-absent present.txt")], { screenHeldIds: new Set<string>(), query: "pkg", root });
     expect(absent.results[0]?.freshness).toBe("contradicted");
   });
 });
@@ -835,14 +837,14 @@ describe("regression: restrictToRoot excludes facts bound to a different root", 
       makeFact({ id: "there", text: "chose Postgres", kind: "decision", scope: "project", scopeRoot: otherRoot }),
     ];
 
-    const { results } = await retrieve(facts, { query: "postgres", root, restrictToRoot: true });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, restrictToRoot: true });
     expect(results.map((result) => result.fact.id)).toEqual(["here"]);
   });
 
   it("keeps global facts regardless of where the query came from", async () => {
     const facts = [makeFact({ id: "g", text: "chose Postgres", kind: "decision", scope: "global", scopeRoot: null })];
 
-    const { results } = await retrieve(facts, { query: "postgres", root, restrictToRoot: true });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, restrictToRoot: true });
     expect(results.map((result) => result.fact.id)).toEqual(["g"]);
   });
 
@@ -864,14 +866,14 @@ describe("regression: restrictToRoot excludes facts bound to a different root", 
       }),
     ];
 
-    const { results } = await retrieve(facts, { query: "postgres", root, restrictToRoot: true });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, restrictToRoot: true });
     expect(results.map((result) => result.fact.id)).toEqual(["inside"]);
   });
 
   it("drops a project fact carrying no binding rather than guessing it belongs here", async () => {
     const facts = [makeFact({ id: "unbound", text: "chose Postgres", kind: "decision", scope: "project", scopeRoot: null })];
 
-    const { results } = await retrieve(facts, { query: "postgres", root, restrictToRoot: true });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "postgres", root, restrictToRoot: true });
     expect(results).toHaveLength(0);
   });
 
@@ -881,7 +883,7 @@ describe("regression: restrictToRoot excludes facts bound to a different root", 
       makeFact({ id: "there", text: "chose Redis", kind: "decision", scope: "project", scopeRoot: otherRoot }),
     ];
 
-    const { results } = await retrieve(facts, { query: "chose", root });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "chose", root });
     expect(results.map((result) => result.fact.id).sort()).toEqual(["here", "there"]);
   });
 });
@@ -905,7 +907,7 @@ describe("regression: superseded facts are excluded entirely from results, not e
       }),
     ];
 
-    const { results } = await retrieve(facts, { query: "chose", root, limit: 1 });
+    const { results } = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "chose", root, limit: 1 });
     // With limit 1, only one result should come back, and it must be the active one
     expect(results).toHaveLength(1);
     expect(results[0]?.fact.id).toBe("active-id");
@@ -922,24 +924,24 @@ describe("usefulness only votes on facts with query evidence", () => {
   const usefulness = new Map([["useful", { surfaced: 3, used: 3 }]]);
 
   it("a confirmed-useful fact that matches nothing in the query never outranks a lexical match", async () => {
-    const outcome = await retrieve(facts, { query: "deploy", root, usefulness });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root, usefulness });
     expect(outcome.results.map((r) => r.fact.id)).toEqual(["match", "useful"]);
   });
 
   it("a query matching nothing lexically, with only usefulness data, reports zeroSignal", async () => {
-    const outcome = await retrieve(facts, { query: "quantum", root, usefulness });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root, usefulness });
     expect(outcome.zeroSignal).toBe(true);
     expect(outcome.results.every((r) => r.score === 0)).toBe(true);
   });
 
   it("an empty query still lets usefulness order the results", async () => {
-    const outcome = await retrieve(facts, { query: "", root, usefulness: new Map([["match", { surfaced: 2, used: 2 }]]) });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, usefulness: new Map([["match", { surfaced: 2, used: 2 }]]) });
     expect(outcome.results.map((r) => r.fact.id)).toEqual(["match", "useful"]);
     expect(outcome.zeroSignal).toBe(false);
   });
 
   it("usefulness still counts for a fact the query has evidence for (entity overlap)", async () => {
-    const outcome = await retrieve(facts, { query: "quantum", root, usefulness, entityOverlap: new Map([["useful", 2]]) });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "quantum", root, usefulness, entityOverlap: new Map([["useful", 2]]) });
     expect(outcome.results[0]?.fact.id).toBe("useful");
   });
 });
@@ -956,6 +958,7 @@ describe("RetrievedFact.queryEvidence", () => {
 
   it("is true for lexical, entity, and graph signals and false for a fact with none", async () => {
     const outcome = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "deploy",
       root,
       entityOverlap: new Map([["entity", 1]]),
@@ -971,13 +974,13 @@ describe("RetrievedFact.queryEvidence", () => {
       makeFact({ id: `f${index}`, text: "plain filler about rice", kind: "fact", embedding: new Float32Array([1, index / 100]) })
     );
     const backend: EmbeddingBackend = { embed: () => new Float32Array([1, 0]) };
-    const outcome = await retrieve(embedded, { query: "quantum", root, embeddingBackend: backend, limit: total });
+    const outcome = await retrieve(embedded, { screenHeldIds: new Set<string>(), query: "quantum", root, embeddingBackend: backend, limit: total });
     const expected = Array.from({ length: QUERY_EVIDENCE_EMBED_TOP_N }, (_unused, index) => `f${index}`).sort();
     expect(evidence(outcome)).toEqual(expected);
   });
 
   it("is false for every fact when the query is empty", async () => {
-    const outcome = await retrieve(facts, { query: "", root, usefulness: new Map([["none", { surfaced: 1, used: 1 }]]) });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, usefulness: new Map([["none", { surfaced: 1, used: 1 }]]) });
     expect(evidence(outcome)).toEqual([]);
   });
 });
@@ -990,11 +993,12 @@ describe("usefulness as a third RRF rank list", () => {
   ];
 
   it("reorders results a confirmed-useful fact would otherwise lose on BM25 alone", async () => {
-    const withoutFeedback = await retrieve(facts, { query: "deploy", root });
+    const withoutFeedback = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
     expect(withoutFeedback.results.map((r) => r.fact.id).slice(0, 2)).toEqual(["a", "b"]);
 
     // `b` is the fact people actually act on; `a` merely says the word "deploy" twice.
     const withFeedback = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "deploy",
       root,
       usefulness: new Map([
@@ -1007,6 +1011,7 @@ describe("usefulness as a third RRF rank list", () => {
 
   it("prefers a fact used 2 of 2 times over one used 2 of 50", async () => {
     const withFeedback = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "",
       root,
       usefulness: new Map([
@@ -1021,7 +1026,7 @@ describe("usefulness as a third RRF rank list", () => {
 
   it("ranks on used over surfaced, so a fact surfaced often does not crowd out one surfaced rarely", async () => {
     const ranking = async (counts: ReadonlyArray<readonly [string, { surfaced: number; used: number }]>): Promise<string[]> => {
-      const outcome = await retrieve(facts, { query: "", root, usefulness: new Map(counts) });
+      const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "", root, usefulness: new Map(counts) });
       return outcome.results.map((r) => r.fact.id).filter((id) => id === "b" || id === "c");
     };
     // `b` is newer and has the higher raw used count in the second case, so neither the recency tie-break nor a raw count can produce the expected order.
@@ -1031,8 +1036,9 @@ describe("usefulness as a third RRF rank list", () => {
 
   it("ignores a surfaced-but-never-confirmed fact rather than demoting it", async () => {
     // Zero used counts must leave the rank list empty. If they did not, every store that had ever logged a recall would switch retrieval into RRF -- and RRF never emits a 0 score, which is the single predicate integration-seam.ts's `--delta` filter uses to tell a match from filler.
-    const baseline = await retrieve(facts, { query: "deploy", root });
+    const baseline = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
     const withZeroes = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "deploy",
       root,
       usefulness: new Map([
@@ -1046,7 +1052,7 @@ describe("usefulness as a third RRF rank list", () => {
 
   it("scores a non-matching fact exactly 0 when no auxiliary list is fused, preserving the --delta contract", async () => {
     // Pinned, not assumed: integration-seam.ts's delta filter keeps a fact suppressed only while `score === 0` ("filler, swept in by the caps"). Switching the single-list path to RRF would give every filler fact a small positive score and silently disable delta suppression entirely.
-    const outcome = await retrieve(facts, { query: "deploy", root });
+    const outcome = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
     const scores = new Map(outcome.results.map((r) => [r.fact.id, r.score]));
     expect(scores.get("c")).toBe(0);
     expect(scores.get("a")).toBeGreaterThan(0);
@@ -1063,17 +1069,18 @@ describe("graphScores as a fourth RRF rank list", () => {
   ];
 
   it("leaves ranking byte-identical when absent or empty -- the default path every store without a caller-computed graph is on", async () => {
-    const withoutGraph = await retrieve(facts, { query: "deploy", root });
-    const withEmptyGraph = await retrieve(facts, { query: "deploy", root, graphScores: new Map() });
+    const withoutGraph = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
+    const withEmptyGraph = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root, graphScores: new Map() });
     expect(withEmptyGraph.results.map((r) => [r.fact.id, r.score])).toEqual(withoutGraph.results.map((r) => [r.fact.id, r.score]));
   });
 
   it("reorders results toward a fact the graph connects to the query even though BM25 alone ranked it last", async () => {
-    const withoutGraph = await retrieve(facts, { query: "deploy", root });
+    const withoutGraph = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
     expect(withoutGraph.results.map((r) => r.fact.id).slice(0, 2)).toEqual(["a", "b"]);
 
     // RRF is rank-based, not magnitude-based: swapping only the top two of a two-entry graph list against a two-entry BM25 list in the opposite order is an exact tie (each fact is first in one list and second in the other) and the recency tie-break decides it right back to `a`. `c` ranked last in the graph list is what actually breaks the tie in `b`'s favor.
     const withGraph = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "deploy",
       root,
       graphScores: new Map([
@@ -1087,8 +1094,9 @@ describe("graphScores as a fourth RRF rank list", () => {
 
   it("ignores an all-zero graph score map rather than letting a degenerate list vote", async () => {
     // A BM25-informative query, mirroring the all-zero-BM25-list regression above: an all-zero graph map must produce an *empty* rank list (see `graphScoreRanking`'s `score > 0` filter), not a zero-filled one that would still enter fusion and let RRF's rank spacing move scores for a signal that never actually differed between any two facts.
-    const baseline = await retrieve(facts, { query: "deploy", root });
+    const baseline = await retrieve(facts, { screenHeldIds: new Set<string>(), query: "deploy", root });
     const withZeroes = await retrieve(facts, {
+      screenHeldIds: new Set<string>(),
       query: "deploy",
       root,
       graphScores: new Map([
@@ -1123,7 +1131,7 @@ describe("pinned facts and the recall cap", () => {
       status: "pinned",
       captured_at: "2020-01-01T00:00:00.000Z",
     });
-    const outcome = await retrieve([pinned, ...newerThan(5)], { query: "", root, limit: 3 });
+    const outcome = await retrieve([pinned, ...newerThan(5)], { screenHeldIds: new Set<string>(), query: "", root, limit: 3 });
     expect(outcome.results.map((result) => result.fact.id)).toContain("pinned-old");
     expect(outcome.results[0]?.fact.id).toBe("pinned-old");
     expect(outcome.shownNonWithheld).toBe(3);
@@ -1133,7 +1141,7 @@ describe("pinned facts and the recall cap", () => {
     // The privilege is scoped to the zero-signal case on purpose. If a pin also won under a real query, `mem pin` would be a ranking cheat code and an irrelevant pinned fact would displace the fact that answers the question.
     const pinned = makeFact({ id: "pinned-irrelevant", text: "we use tabs for indentation", kind: "preference", status: "pinned" });
     const match = makeFact({ id: "relevant", text: "deployments use blue-green rollout", kind: "decision" });
-    const outcome = await retrieve([pinned, match], { query: "blue-green rollout", root });
+    const outcome = await retrieve([pinned, match], { screenHeldIds: new Set<string>(), query: "blue-green rollout", root });
     expect(outcome.results[0]?.fact.id).toBe("relevant");
   });
 });
@@ -1187,7 +1195,7 @@ describe("ranking ties break by fact id", () => {
       makeFact({ id: "fact-c", text: "chose Postgres over Mongo", kind: "decision", captured_at: stamp }),
       makeFact({ id: "fact-a", text: "chose Postgres over Mongo", kind: "decision", captured_at: stamp }),
     ];
-    const { results } = await retrieve(order.map((index) => facts[index] as Fact), { query, root });
+    const { results } = await retrieve(order.map((index) => facts[index] as Fact), { screenHeldIds: new Set<string>(), query, root });
     return results.map((result) => result.fact.id);
   }
 
@@ -1245,7 +1253,7 @@ describe("retrieve evaluates freshness in rank order", () => {
       tickingClock();
       const outcome = await retrieve(
         order.map((index) => facts[index] as Fact),
-        { query: "quartz", root, poolIsInScope: true, anchorTimeBudgetMs: 6 }
+        { screenHeldIds: new Set<string>(), query: "quartz", root, poolIsInScope: true, anchorTimeBudgetMs: 6 }
       );
       vi.restoreAllMocks();
       const byId = new Map(outcome.results.map((result) => [result.fact.id, result]));

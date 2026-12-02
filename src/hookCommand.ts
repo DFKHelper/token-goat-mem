@@ -4,6 +4,7 @@ import type { Command } from "commander";
 
 import { guard, UsageError } from "./cliRuntime.js";
 import { parseHookEnvelope, primeHookStdin, readStreamWithTimeout } from "./hook-envelope.js";
+import { hooksSkipped } from "./hookGuard.js";
 import { MEM_HOOK_EVENT_SLUGS, RETIRED_MEM_HOOK_SLUGS, type MemHookSlug } from "./wiring.js";
 
 /** The subcommand and flags each slug implies, exactly what the flag-carrying hook string wrote before `--root`, which `buildHookArgv` appends. */
@@ -51,6 +52,9 @@ export function registerHookCommand(program: Command, options: HookCommandOption
     .allowExcessArguments(false)
     .action(
       guard(async (event: string) => {
+        if (hooksSkipped(process.env)) {
+          return;
+        }
         if (retired.has(event)) {
           return;
         }
