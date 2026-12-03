@@ -112,6 +112,21 @@ describe("arch:write and arch:check on temp git repo fixtures", () => {
     }
   });
 
+  it("arch:check JSON status reports drift for a stub Role, as the exit code does", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA, "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const docPath = join(dir, "ARCHITECTURE.md");
+      writeFileSync(docPath, readFileSync(docPath, "utf8").replace("| Alpha role |", "| Core module: a |"), "utf8");
+      const result = runSync(dir, { mode: "check", format: "json", strictCurated: false });
+      expect(result.exitCode, "a stub Role fails the JSON check").toBe(1);
+      expect(result.jsonPayload?.status, "the JSON status agrees with the exit code").toBe("drift");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("arch:check passes a fallback Role whose module doc gives no sentence", () => {
     const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
     try {

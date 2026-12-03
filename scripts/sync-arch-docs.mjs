@@ -458,16 +458,18 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
     for (const p of uncategorized) stderr.push(`error: ${p}: matches no declared layer in ${CONFIG_FILE} (classified ${UNCATEGORIZED})`);
   }
 
+  // In check mode one verdict feeds the exit code and the JSON status, so the two cannot disagree.
+  const failing = changed || uncategorized.length > 0 || badRoles.length > 0;
   let exitCode;
   if (mode === "check") {
-    exitCode = changed || uncategorized.length > 0 || badRoles.length > 0 ? 1 : 0;
+    exitCode = failing ? 1 : 0;
   } else {
     if (changed) writeFileSync(docPath, newDocText, "utf8");
     exitCode = uncategorized.length > 0 || (strictCurated && events.length > 0) ? 1 : 0;
   }
 
   const jsonPayload = {
-    status: changed ? "drift" : "ok",
+    status: (mode === "check" ? failing : changed) ? "drift" : "ok",
     unmapped,
     obsolete,
     curated_at_risk: sortedEvents.map((e) => e.message).sort(bytewiseCompare),
