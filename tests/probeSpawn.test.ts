@@ -145,6 +145,10 @@ describe("abandonedChildPid", () => {
     const stdout = '{"childPid":4242}\n{"childPid":9999}\n';
     expect(abandonedChildPid({ error: timedOut, stdout })).toBe(4242);
   });
+
+  it("returns undefined when a childPid line follows a first line that is not one", () => {
+    expect(abandonedChildPid({ error: timedOut, stdout: 'hello\n{"childPid":1234}\n' })).toBeUndefined();
+  });
 });
 
 // The tree walk under test is taskkill /T, which exists only on Windows; POSIX signals a process group instead.

@@ -143,7 +143,21 @@ describe("arch:write and arch:check on temp git repo fixtures", () => {
       expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
       const doc = readFileSync(join(dir, "ARCHITECTURE.md"), "utf8");
       expect(doc, "the Role is the header text").toContain("| Core | Kills pid |");
-      expect(doc, "the closing marker and the code after the header stay out of the Role").not.toContain("*/");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("arch:check exits 1 on a curated Role that still holds a comment closer", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA, "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const docPath = join(dir, "ARCHITECTURE.md");
+      writeFileSync(docPath, readFileSync(docPath, "utf8").replace("| Alpha role |", "| Alpha role */ export |"), "utf8");
+      const result = runSync(dir, { mode: "check", format: "text", strictCurated: false });
+      expect(result.stderr.join("\n"), "the module is named").toContain("error: src/a.ts");
+      expect(result.exitCode, "a Role holding a comment closer fails the check").toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

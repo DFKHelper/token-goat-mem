@@ -435,7 +435,12 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
     const existing = existingMap.get(p);
     return existing !== undefined && existing.role === computeExtractedRole("", layerFor(config.layers, p), p) && freshRole(p) !== existing.role;
   };
-  const stubRoles = discovered.filter(isStub).sort(bytewiseCompare);
+  // A curated Role keeps a comment closer that no rewrite would remove.
+  const hasCommentCloser = (p) => {
+    const existing = existingMap.get(p);
+    return existing !== undefined && existing.role.includes("*/");
+  };
+  const badRoles = discovered.filter((p) => isStub(p) || hasCommentCloser(p)).sort(bytewiseCompare);
 
   const stderr = [];
   if (mode === "check") {
@@ -443,7 +448,11 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
     for (const p of obsolete) stderr.push(`error: ${p}: entry in ${config.doc} but module no longer exists (run npm run arch:write)`);
     for (const e of sortedEvents) stderr.push(`warn: ${e.message}`);
     for (const p of uncategorized) stderr.push(`error: ${p}: matches no declared layer in ${CONFIG_FILE} (classified ${UNCATEGORIZED})`);
-    for (const p of stubRoles) stderr.push(`error: ${p}: Role is the generator's fallback but the module doc gives "${freshRole(p)}" (set the Role to that sentence, or delete the row and run npm run arch:write)`);
+    for (const p of badRoles) {
+      stderr.push(hasCommentCloser(p)
+        ? `error: ${p}: Role holds a comment closer "*/" (delete the row and run npm run arch:write, or correct the Role by hand)`
+        : `error: ${p}: Role is the generator's fallback but the module doc gives "${freshRole(p)}" (set the Role to that sentence, or delete the row and run npm run arch:write)`);
+    }
   } else if (mode === "write") {
     for (const e of sortedEvents) stderr.push(`warn: ${e.message}`);
     for (const p of uncategorized) stderr.push(`error: ${p}: matches no declared layer in ${CONFIG_FILE} (classified ${UNCATEGORIZED})`);
@@ -451,7 +460,7 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
 
   let exitCode;
   if (mode === "check") {
-    exitCode = changed || uncategorized.length > 0 || stubRoles.length > 0 ? 1 : 0;
+    exitCode = changed || uncategorized.length > 0 || badRoles.length > 0 ? 1 : 0;
   } else {
     if (changed) writeFileSync(docPath, newDocText, "utf8");
     exitCode = uncategorized.length > 0 || (strictCurated && events.length > 0) ? 1 : 0;
