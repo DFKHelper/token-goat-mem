@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { scanTranscript, TRANSCRIPT_TAIL_BYTES } from "../src/sessionScan.js";
+import { readTranscriptFrom, scanTranscript, TRANSCRIPT_TAIL_BYTES } from "../src/sessionScan.js";
 import { countFactsWithStatus, runBundleSync } from "./support/bundle.js";
 
 const TAIL_SENTENCE = "never commit the lockfile by hand";
@@ -113,6 +113,22 @@ describe("scanTranscript reads a bounded tail", () => {
       const path = join(dir, "transcript.jsonl");
       writeFileSync(path, "", "utf8");
       expect(scanTranscript(path)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(i) reads only the tail of a transcript over the cap when the cursor is stale", () => {
+    // Red on a read from byte 0: the early turn is in the file but outside the tail window.
+    const dir = mkdtempSync(join(tmpdir(), "mem-scan-tail-"));
+    try {
+      const path = join(dir, "transcript.jsonl");
+      writeFileSync(path, [userLine(EARLY_SENTENCE), fillerExceedingTail(), userLine(TAIL_SENTENCE)].join("\n"), "utf8");
+      const stale = readTranscriptFrom(path, undefined).next;
+      const edited = userLine(`${EARLY_SENTENCE}, edited`);
+      writeFileSync(path, [edited, fillerExceedingTail(), userLine(TAIL_SENTENCE)].join("\n"), "utf8");
+      const turns = readTranscriptFrom(path, stale).window.map((turn) => [turn.text, turn.turnIndex]);
+      expect(turns).toEqual([[TAIL_SENTENCE, 0]]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

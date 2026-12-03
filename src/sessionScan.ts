@@ -480,7 +480,7 @@ export function candidatesFromWindow(window: readonly TranscriptWindowTurn[]): C
     window.map((turn) => turn.text),
     window.map((turn) => turn.capturedAt)
   );
-  // `turnIndex` leaves this module as `<transcript>#turn<n>` in a suggestion's `source_ref`, so it has to mean a position in the transcript rather than in the window. Numbering from the slice made the pointer slide: the same sentence reported a different turn on every scan as the transcript grew past the cap, so provenance neither located the sentence nor stayed put.
+  // turnIndex is the source_ref turn: a transcript position, or window-relative on a capped first scan.
   return candidates.map((candidate) => ({ ...candidate, turnIndex: window[candidate.turnIndex]?.turnIndex ?? candidate.turnIndex }));
 }
 
