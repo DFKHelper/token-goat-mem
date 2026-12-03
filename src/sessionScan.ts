@@ -332,12 +332,12 @@ function resumableCursor(
     const tailMatches = fingerprintRange(fd, tailStart, cursor.tailLength) === cursor.tail;
     return headMatches && tailMatches ? cursor : undefined;
   } catch {
-    // A check that cannot read proves nothing, so the file is read from the start rather than skipped.
+    // A check that cannot read proves nothing, so the scan starts at byte 0, or the tail when over the cap.
     return undefined;
   }
 }
 
-/** Reads user turns past `cursor` in chunks; a stale cursor restarts from byte 0. Throws if unopenable. */
+/** Reads user turns past `cursor` in chunks; a stale cursor is treated as none. Throws if unopenable. */
 export function readTranscriptFrom(
   transcriptPath: string,
   cursor: TranscriptCursor | undefined,
@@ -347,7 +347,7 @@ export function readTranscriptFrom(
   try {
     return scanBytes(transcriptPath, cursor, options, flag);
   } catch (error) {
-    // A resumed read that fails is rescanned from byte 0: the cursor proves nothing, a full scan does.
+    // A resumed read that fails is rescanned with no cursor: byte 0, or the tail when over the cap.
     if (cursor === undefined || flag.failed) {
       throw error;
     }

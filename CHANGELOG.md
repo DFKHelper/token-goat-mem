@@ -4,6 +4,10 @@ All notable changes to Token-Goat Mem are documented in this file. **This file i
 
 ## [Unreleased]
 
+### Fixed
+
+- **A first or cursor-less scan of a transcript over 16 MiB reads only its last 16 MiB.** An unusable cursor counts as no cursor.
+
 ## [0.6.1] - 2026-12-02
 
 ### Added

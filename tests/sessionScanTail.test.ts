@@ -24,7 +24,7 @@ function fillerExceedingTail(): string {
   return Array.from({ length: count }, () => ASSISTANT_LINE).join("\n");
 }
 
-describe("scanTranscript reads a bounded tail", () => {
+describe("the tail cap on a first or cursor-less transcript scan", () => {
   it("(a) returns the candidate in the tail of a transcript over the cap", () => {
     const dir = mkdtempSync(join(tmpdir(), "mem-scan-tail-"));
     try {
