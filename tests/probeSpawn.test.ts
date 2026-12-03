@@ -131,10 +131,24 @@ describe("abandonedChildPid", () => {
   it("returns undefined for a malformed childPid line", () => {
     expect(abandonedChildPid({ error: timedOut, stdout: '{"childPid":42x}\n' })).toBeUndefined();
   });
+
+  it("returns undefined for a childPid of 0", () => {
+    expect(abandonedChildPid({ error: timedOut, stdout: '{"childPid":0}\n' })).toBeUndefined();
+  });
+
+  it("returns undefined for a non-timeout error even with a childPid line", () => {
+    const spawnFailed = Object.assign(new Error("spawnSync cmd.exe ENOENT"), { code: "ENOENT" });
+    expect(abandonedChildPid({ error: spawnFailed, stdout: '{"childPid":4242}\n' })).toBeUndefined();
+  });
+
+  it("returns the first childPid line when a later line repeats the shape", () => {
+    const stdout = '{"childPid":4242}\n{"childPid":9999}\n';
+    expect(abandonedChildPid({ error: timedOut, stdout })).toBe(4242);
+  });
 });
 
 // The tree walk under test is taskkill /T, which exists only on Windows; POSIX signals a process group instead.
-describe.runIf(isWindows)("killProcessTree on a real cmd.exe tree", () => {
+describe.runIf(isWindows)("killProcessTree on a real cmd.exe tree (Windows only: taskkill /T tree semantics)", () => {
   const TREE_SCRIPT = "console.log(process.pid); setInterval(function () {}, 600000);";
   const spawnedPids: number[] = [];
 
@@ -168,7 +182,9 @@ describe.runIf(isWindows)("killProcessTree on a real cmd.exe tree", () => {
       shell.once("exit", () => reject(new Error("the shell exited before it printed a pid")));
     });
     spawnedPids.push(grandchildPid);
+    const drained = new Promise<void>((resolve) => shell.stdout.once("close", () => resolve()));
     killProcessTree(shellPid);
+    await drained;
     expect(pidExists(grandchildPid), "the grandchild outlived killProcessTree on its shell").toBe(false);
     await exited;
     expect(pidExists(shellPid), "the shell outlived killProcessTree").toBe(false);

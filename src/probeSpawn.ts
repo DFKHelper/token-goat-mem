@@ -56,7 +56,10 @@ const arm = () => {
   }
   timer = setTimeout(() => {
     if (child.pid !== undefined) {
-      spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
+      // The helper cannot import processTree because it runs as a node -e string.
+      const { join } = require("node:path");
+      const taskkill = join(process.env["SystemRoot"] ?? "C:/Windows", "System32", "taskkill.exe");
+      spawnSync(taskkill, ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
     }
     finish(null, "ETIMEDOUT");
   }, budget);
@@ -127,6 +130,7 @@ export function abandonedChildPid(helper: SpawnedHelper): number | undefined {
 
 /** Kills the tree of the child whose pid the helper reported, when spawnSync's backstop cut the helper off. */
 function killAbandonedChild(helper: SpawnedHelper): void {
+  // limit: a grandchild outliving its shell is not reached; revisit-when: a .cmd shim detaches a child.
   const pid = abandonedChildPid(helper);
   // Liveness is enough: the pid is the shell the backstop kills, read microseconds after spawnSync returns.
   if (pid !== undefined && processIsAlive(pid)) {
