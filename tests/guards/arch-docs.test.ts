@@ -1,6 +1,6 @@
 /** Guard that ARCHITECTURE.md's generated component table is in sync with `src/`, by calling `runSync` and `selfTest` from `scripts/sync-arch-docs.mjs` in-process -- the same engine `npm run arch:check` and `npm run arch:write` invoke, with no node spawn and so no per-test timeout override. */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,58 @@ describe("arch:write and arch:check on temp git repo fixtures", () => {
       expect(runSync(dir, { mode: "check", format: "text", strictCurated: false }).exitCode).toBe(0);
       writeFileSync(join(dir, "src/c.ts"), "export const c = 3;\n", "utf8");
       expect(runSync(dir, { mode: "check", format: "text", strictCurated: false }).exitCode, "untracked src/c.ts is not listed").toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("arch:check fails a stub Role whose module doc gives a sentence, and names the fix", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA, "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const docPath = join(dir, "ARCHITECTURE.md");
+      writeFileSync(docPath, readFileSync(docPath, "utf8").replace("| Alpha role |", "| Core module: a |"), "utf8");
+      const result = runSync(dir, { mode: "check", format: "text", strictCurated: false });
+      expect(result.exitCode, "a stub Role whose module has a doc sentence must fail the check").toBe(1);
+      expect(result.stderr.join("\n")).toContain('src/a.ts: Role is the generator\'s fallback but the module doc gives "Alpha role"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("arch:check passes a fallback Role whose module doc gives no sentence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": "export const a = 1;\n", "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      expect(runSync(dir, { mode: "check", format: "text", strictCurated: false }).exitCode, "the fallback is the generator's own Role").toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("arch:check passes a hand-written Role that differs from the module doc", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA, "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const docPath = join(dir, "ARCHITECTURE.md");
+      writeFileSync(docPath, readFileSync(docPath, "utf8").replace("| Alpha role |", "| Hand-written role |"), "utf8");
+      expect(runSync(dir, { mode: "check", format: "text", strictCurated: false }).exitCode, "a curated Role is not a stub").toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a single-line doc header yields its text alone, without the closing marker or the code after it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": "/** Kills pid */\nexport const a = 1;\n/** later */\n", "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const doc = readFileSync(join(dir, "ARCHITECTURE.md"), "utf8");
+      expect(doc, "the Role is the header text").toContain("| Core | Kills pid |");
+      expect(doc, "the closing marker and the code after the header stay out of the Role").not.toContain("*/");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -156,6 +156,8 @@ function extractCommentBlock(text) {
     .trim()
     .replace(/^\/\*\*/u, "")
     .trim();
+  const firstClose = first.indexOf("*/");
+  if (firstClose !== -1) return first.slice(0, firstClose).replace(/\s+/gu, " ").trim();
   if (first) collected.push(first);
   for (i++; i < lines.length; i++) {
     const trimmed = lines[i].trim();
@@ -428,12 +430,20 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
   const uncategorized = uncategorizedPaths.slice().sort(bytewiseCompare);
   const sortedEvents = events.slice().sort((a, b) => bytewiseCompare(a.path, b.path));
 
+  const isStub = (p) => {
+    // An empty doc text gives the fallback Role, the text a stub carries.
+    const existing = existingMap.get(p);
+    return existing !== undefined && existing.role === computeExtractedRole("", layerFor(config.layers, p), p) && freshRole(p) !== existing.role;
+  };
+  const stubRoles = discovered.filter(isStub).sort(bytewiseCompare);
+
   const stderr = [];
   if (mode === "check") {
     for (const p of unmapped) stderr.push(`error: ${p}: module not present in ${config.doc} component table (run npm run arch:write)`);
     for (const p of obsolete) stderr.push(`error: ${p}: entry in ${config.doc} but module no longer exists (run npm run arch:write)`);
     for (const e of sortedEvents) stderr.push(`warn: ${e.message}`);
     for (const p of uncategorized) stderr.push(`error: ${p}: matches no declared layer in ${CONFIG_FILE} (classified ${UNCATEGORIZED})`);
+    for (const p of stubRoles) stderr.push(`error: ${p}: Role is the generator's fallback but the module doc gives "${freshRole(p)}" (set the Role to that sentence, or delete the row and run npm run arch:write)`);
   } else if (mode === "write") {
     for (const e of sortedEvents) stderr.push(`warn: ${e.message}`);
     for (const p of uncategorized) stderr.push(`error: ${p}: matches no declared layer in ${CONFIG_FILE} (classified ${UNCATEGORIZED})`);
@@ -441,7 +451,7 @@ export function runSync(repoRoot, { mode, format, strictCurated, git = REAL_GIT 
 
   let exitCode;
   if (mode === "check") {
-    exitCode = changed || uncategorized.length > 0 ? 1 : 0;
+    exitCode = changed || uncategorized.length > 0 || stubRoles.length > 0 ? 1 : 0;
   } else {
     if (changed) writeFileSync(docPath, newDocText, "utf8");
     exitCode = uncategorized.length > 0 || (strictCurated && events.length > 0) ? 1 : 0;
