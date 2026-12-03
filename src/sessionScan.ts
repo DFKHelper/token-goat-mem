@@ -33,6 +33,9 @@ const DISCOURSE_PREFIX = /^(?:(?:please|also|so|ok|okay|note(?: that)?)[,:]?\s+)
 /** Upper bound on user turns extracted and screened, from the end. Caps extraction, not bytes read. */
 export const MAX_SCANNED_TURNS = 200;
 
+/** Bytes read from a transcript's end per scan. limit: 16 MiB revisit-when: a single turn exceeds it */
+export const TRANSCRIPT_TAIL_BYTES = 16 * 1024 * 1024;
+
 /** Longest candidate kept. A fact that does not fit here is prose, not a durable statement. */
 export const MAX_CANDIDATE_LENGTH = 300;
 
@@ -363,7 +366,11 @@ function scanBytes(
     const size = fstatSync(fd).size;
     const resume = resumableCursor(fd, size, cursor);
     let userTurns = resume?.userTurns ?? 0;
-    let consumed = resume?.offset ?? 0;
+    // A transcript over the cap with no resumable cursor is read from one byte before its tail.
+    const capped = resume === undefined && size > TRANSCRIPT_TAIL_BYTES;
+    let consumed = resume?.offset ?? (capped ? size - TRANSCRIPT_TAIL_BYTES - 1 : 0);
+    // The first piece is the line the tail starts in, or empty when the tail starts one: dropped unparsed.
+    let dropPartial = capped;
     const headLength = Math.min(HEAD_FINGERPRINT_BYTES, size);
     const head = fingerprintRange(fd, 0, headLength);
 
@@ -425,7 +432,7 @@ function scanBytes(
       while (newline !== -1) {
         lineLength += newline - from;
         // A line over the cap was discarded as it streamed, so it is consumed here without being parsed.
-        if (lineLength <= MAX_LINE_BYTES) {
+        if (!dropPartial && lineLength <= MAX_LINE_BYTES) {
           const piece = data.subarray(from, newline);
           const entry = parseLine(parts.length === 0 ? piece : Buffer.concat([...parts, piece]));
           if (entry !== undefined) {
@@ -435,6 +442,7 @@ function scanBytes(
         consumed += lineLength + 1;
         parts = [];
         lineLength = 0;
+        dropPartial = false;
         from = newline + 1;
         if (consumed - lastCheckpoint >= checkpointEvery) {
           lastCheckpoint = consumed;
@@ -451,7 +459,7 @@ function scanBytes(
       }
     }
     // An unterminated last line is consumed once it parses: a file still being written is not half-read.
-    if (lineLength > 0 && lineLength <= MAX_LINE_BYTES) {
+    if (!dropPartial && lineLength > 0 && lineLength <= MAX_LINE_BYTES) {
       const entry = parseLine(Buffer.concat(parts));
       if (entry !== undefined) {
         consumeEntry(entry);
@@ -466,7 +474,7 @@ function scanBytes(
   }
 }
 
-/** The candidates in a window of user turns, numbered by their position in the whole transcript. */
+/** The candidates in a window of user turns, numbered by transcript position (window-relative if capped). */
 export function candidatesFromWindow(window: readonly TranscriptWindowTurn[]): Candidate[] {
   const candidates = extractCandidates(
     window.map((turn) => turn.text),
