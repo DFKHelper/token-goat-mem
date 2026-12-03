@@ -127,6 +127,34 @@ describe("arch:write and arch:check on temp git repo fixtures", () => {
     }
   });
 
+  it("arch:write JSON status reports drift when the table was out of date", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const docPath = join(dir, "ARCHITECTURE.md");
+      const before = readFileSync(docPath, "utf8");
+      writeFileSync(join(dir, "src/b.ts"), roleB, "utf8");
+      const result = runSync(dir, { mode: "write", format: "json", strictCurated: false });
+      expect(result.jsonPayload?.status, "write mode added the module missing from the table, so the JSON status is drift").toBe("drift");
+      expect(readFileSync(docPath, "utf8"), "write mode rewrote the table, so its content changed").not.toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("arch:write JSON status reports ok when the table is already up to date", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
+    try {
+      fixtureRepo(dir, { "src/a.ts": roleA, "src/b.ts": roleB });
+      expect(runSync(dir, { mode: "write", format: "text", strictCurated: false }).exitCode).toBe(0);
+      const result = runSync(dir, { mode: "write", format: "json", strictCurated: false });
+      expect(result.jsonPayload?.status, "write mode changed nothing, so the JSON status is ok").toBe("ok");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("arch:check passes a fallback Role whose module doc gives no sentence", () => {
     const dir = mkdtempSync(join(tmpdir(), "arch-docs-fixture-"));
     try {

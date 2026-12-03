@@ -210,10 +210,14 @@ The table below the marker comment is **generated**, not hand-maintained. `scrip
 discovers every module in `src/` via `git ls-files`, classifies it into a layer from
 `.arch-doc-sync.json`, and extracts a Role (from the module's own doc-comment) and its key exports.
 
-- `npm run arch:write` regenerates the table in place.
+- `npm run arch:write` regenerates the table in place and exits 1 on a write error. It leaves a stub
+  Role in place (it does not invent a Role); `npm run arch:check` reports it.
 - `npm run arch:check` is read-only and fails (exit 1) on any drift -- a new or removed module, a
-  changed export list, or a module that matches no declared layer. It runs as part of the guards tier
-  (`tests/guards/arch-docs.test.ts`), which the pre-commit hook and CI both enforce.
+  changed export list, or a module that matches no declared layer. It also fails on a generator
+  fallback Role (`<Layer> module: <name>`) whose module doc now gives a sentence, and on a Role holding
+  a comment closer `*/`. With `--format=json` (check mode) it prints a `status` that is `drift`
+  whenever the exit code is 1. It runs as part of the guards tier (`tests/guards/arch-docs.test.ts`),
+  which the pre-commit hook and CI both enforce.
 - A Role you edit by hand is preserved as curated: as long as it differs from what fresh extraction
   would produce for that path, `--write` never overwrites it, and a rename or split is followed via
   git history so a curated Role survives a `git mv` too.
